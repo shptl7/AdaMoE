@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+# build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "adamoe"
+version = "0.1.0"
+description = "Adaptive Mixture-of-Experts with Super Expert Protection"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Shrey Patel"},
+]
+keywords = ["mixture-of-experts", "transformers", "deep-learning", "NLP"]
+
+dependencies = [
+    "torch>=2.2.0",
+    "transformers>=4.38.0",
+    "datasets>=2.17.0",
+    "tokenizers>=0.15.0",
+    "wandb>=0.16.0",
+    "numpy>=1.24.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+eval = [
+    "lm-eval>=0.4.0",
+]
+dashboard = [
+    "streamlit>=1.31.0",
+    "plotly>=5.18.0",
+    "altair>=5.2.0",
+    "pandas>=2.1.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.2.0",
+    "pre-commit>=3.6.0",
+]
+all = ["adamoe[eval,dashboard,dev]"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
