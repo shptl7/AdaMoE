@@ -26,14 +26,11 @@ class DataConfig:
     # SlimPajama: 627B tokens, deduplicated, multi-domain
     # Good balance of quality and size. Alternatives: C4, RedPajama
 
-    tokenizer_name: str = "EleutherAI/gpt-neox-20b"
-    # GPT-NeoX tokenizer: 50K vocab, BPE
-    # We override vocab_size in model config to 32K for efficiency
-    # but use this tokenizer's encoding. Tokens > 32K get mapped to UNK.
-    # Alternative: use "meta-llama/Llama-2-7b-hf" tokenizer (32K vocab, exact match)
-
-    # If you have gated access to Llama tokenizer, switch to:
-    # tokenizer_name: str = "meta-llama/Llama-2-7b-hf"
+    tokenizer_name: str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+    # Ungated copy of the Llama-2 tokenizer: exactly 32K vocab, matching the
+    # model's vocab_size, so the >=32000 clamp in data.py never fires.
+    # The previous default, GPT-NeoX (50K vocab), had every id >=32000 clamped
+    # to 0, which in NeoX is <|endoftext|> -- rare tokens became fake EOS.
 
     max_seq_len: int = 1024
 
