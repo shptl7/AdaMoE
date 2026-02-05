@@ -288,7 +288,10 @@ def parse_args_into_config() -> TrainConfig:
     if args.wandb_entity:
         config.wandb_entity = args.wandb_entity
 
-    # Recompute derived values
+    # Recompute derived values. TrainConfig() already derived max_steps from the
+    # default total_tokens, so clear it or --total_tokens would be ignored.
+    if args.max_steps is None:
+        config.max_steps = None
     config.__post_init__()
 
     return config
