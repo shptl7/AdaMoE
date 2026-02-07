@@ -32,7 +32,7 @@ class DataConfig:
     # The previous default, GPT-NeoX (50K vocab), had every id >=32000 clamped
     # to 0, which in NeoX is <|endoftext|> -- rare tokens became fake EOS.
 
-    max_seq_len: int = 1024
+    max_seq_len: int = 512
 
     # Streaming: don't download the full 627B dataset
     streaming: bool = True

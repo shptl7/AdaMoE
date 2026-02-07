@@ -32,18 +32,23 @@ import torch.nn.functional as F
 @dataclass
 class AdaMoEConfig:
     """
-    At this scale (~300M dense), we can train on 1x A100 in ~24h for 10B tokens.
+    Sized so each run fits ~3h on one L4 (one 4h Kaggle session, 4 runs in
+    parallel): ~26.5M params dense, ~59.5M total / ~31.2M active as MoE.
+    The previous 177M-dense defaults were hidden 1024, 12 layers, 16 heads,
+    FFN 2816, seq 1024, MoE layers 3-8; checkpoints trained with them need
+    those values passed explicitly to load.
+
     The architecture is designed to be upgraded to MoE by replacing
     `FeedForward` with `MoELayer` in selected transformer blocks.
     """
     # --- Model Architecture ---
     vocab_size: int = 32_000          # Llama tokenizer vocab
-    hidden_dim: int = 1024            # d_model
-    num_layers: int = 12              # transformer blocks
-    num_heads: int = 16               # attention heads
+    hidden_dim: int = 384             # d_model
+    num_layers: int = 8               # transformer blocks
+    num_heads: int = 6                # attention heads
     head_dim: int = 64                # hidden_dim // num_heads
-    intermediate_dim: int = 2816      # FFN intermediate (~2.75x hidden, Llama-style)
-    max_seq_len: int = 1024           # context window
+    intermediate_dim: int = 1024      # FFN intermediate (~2.67x hidden, Llama-style)
+    max_seq_len: int = 512            # context window
     
     # --- Regularization ---
     dropout: float = 0.0              # no dropout (modern practice for LLMs)
@@ -56,7 +61,9 @@ class AdaMoEConfig:
     # --- MoE (placeholders) ---
     num_experts: int = 8
     top_k: int = 2
-    moe_layers: list = field(default_factory=lambda: [3, 4, 5, 6, 7, 8])
+    # Middle half of the stack, same placement rule as the original 12-layer design.
+    # 8 experts (not 4) so pruning 0-4 experts/layer gives a usable curve.
+    moe_layers: list = field(default_factory=lambda: [2, 3, 4, 5])
     
     def __post_init__(self):
         assert self.hidden_dim % self.num_heads == 0, \
