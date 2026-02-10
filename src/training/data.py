@@ -22,6 +22,8 @@ Usage:
         labels = batch["labels"]        # same, shifted internally by model
 """
 
+from pathlib import Path
+
 import torch
 from torch.utils.data import IterableDataset, DataLoader
 from typing import Iterator, Optional
@@ -213,6 +215,67 @@ class ValidationDataset(IterableDataset):
             yield item
 
 
+class TokenFileDataset(IterableDataset):
+    """
+    Pre-tokenized flat uint16 token file written by scripts/prepare_data.py.
+    Used when --dataset_name points at a local directory (offline training).
+
+    random_windows=True  (train): endless windows at random offsets. Each
+        DataLoader worker gets its own RNG stream, otherwise all workers would
+        yield identical batches.
+    random_windows=False (val): consecutive non-overlapping windows from the
+        start of the file, so every evaluation sees the same tokens. Callers
+        stop after their own batch limit.
+    """
+
+    def __init__(self, path: Path, max_seq_len: int, random_windows: bool, seed: int = 42):
+        super().__init__()
+        self.path = str(path)
+        self.max_seq_len = max_seq_len
+        self.random_windows = random_windows
+        self.seed = seed
+
+    def _window(self, data: np.ndarray, start: int) -> dict:
+        input_ids = torch.from_numpy(data[start:start + self.max_seq_len].astype(np.int64))
+        return {"input_ids": input_ids, "labels": input_ids.clone()}
+
+    def __iter__(self) -> Iterator[dict]:
+        # Opened here, not in __init__, so the dataset pickles cheaply into workers.
+        data = np.memmap(self.path, dtype=np.uint16, mode="r")
+        last_start = len(data) - self.max_seq_len
+        if not self.random_windows:
+            for start in range(0, last_start + 1, self.max_seq_len):
+                yield self._window(data, start)
+            return
+
+        # Known limitation: --resume replays the same window sequence as the run's
+        # start; pass a new --seed on resume if multi-session runs ever matter.
+        worker_info = torch.utils.data.get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        rng = np.random.default_rng([self.seed, worker_id])
+        while True:
+            yield self._window(data, int(rng.integers(0, last_start + 1)))
+
+
+def _token_dir(config) -> Path | None:
+    """Local directory with train.bin / val.bin, or None for a HuggingFace dataset name."""
+    path = Path(config.data.dataset_name)
+    return path if (path / "train.bin").is_file() else None
+
+
+def _make_val_dataset(config) -> IterableDataset:
+    token_dir = _token_dir(config)
+    if token_dir is not None:
+        return TokenFileDataset(token_dir / "val.bin", config.data.max_seq_len, random_windows=False)
+    return ValidationDataset(
+        dataset_name=config.data.dataset_name,
+        tokenizer_name=config.data.tokenizer_name,
+        max_seq_len=config.data.max_seq_len,
+        max_examples=config.eval_steps * config.micro_batch_size,
+        seed=config.data.seed,
+    )
+
+
 def create_dataloaders(config) -> tuple:
     """
     Create train and validation DataLoaders.
@@ -228,17 +291,25 @@ def create_dataloaders(config) -> tuple:
         for batch in train_loader:
             input_ids = batch["input_ids"].to(device)  # (B, seq_len)
     """
-    # Training dataset (streaming, shuffled, packed)
-    train_dataset = PackedTextDataset(
-        dataset_name=config.data.dataset_name,
-        tokenizer_name=config.data.tokenizer_name,
-        max_seq_len=config.data.max_seq_len,
-        split="train",
-        streaming=config.data.streaming,
-        shuffle_buffer_size=config.data.shuffle_buffer_size,
-        seed=config.data.seed,
-    )
-    
+    token_dir = _token_dir(config)
+    if token_dir is not None:
+        # config.seed (not data.seed) so --seed replicates differ in data order too.
+        train_dataset = TokenFileDataset(
+            token_dir / "train.bin", config.data.max_seq_len,
+            random_windows=True, seed=config.seed,
+        )
+    else:
+        # Training dataset (streaming, shuffled, packed)
+        train_dataset = PackedTextDataset(
+            dataset_name=config.data.dataset_name,
+            tokenizer_name=config.data.tokenizer_name,
+            max_seq_len=config.data.max_seq_len,
+            split="train",
+            streaming=config.data.streaming,
+            shuffle_buffer_size=config.data.shuffle_buffer_size,
+            seed=config.data.seed,
+        )
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=config.micro_batch_size,
@@ -248,17 +319,9 @@ def create_dataloaders(config) -> tuple:
         # Note: no sampler for IterableDataset
     )
     
-    # Validation dataset (streaming, deterministic, limited size)
-    val_dataset = ValidationDataset(
-        dataset_name=config.data.dataset_name,
-        tokenizer_name=config.data.tokenizer_name,
-        max_seq_len=config.data.max_seq_len,
-        max_examples=config.eval_steps * config.micro_batch_size,
-        seed=config.data.seed,
-    )
-    
+    # Validation dataset (deterministic; evaluators cap the batch count)
     val_loader = DataLoader(
-        val_dataset,
+        _make_val_dataset(config),
         batch_size=config.micro_batch_size,
         num_workers=0,  # Must be 0 to avoid fork+requests SSL deadlock during training
         pin_memory=True,
@@ -270,16 +333,8 @@ def create_dataloaders(config) -> tuple:
 
 def create_val_dataloader(config) -> DataLoader:
     """Create only the validation DataLoader to avoid recreating train_loader overhead."""
-    val_dataset = ValidationDataset(
-        dataset_name=config.data.dataset_name,
-        tokenizer_name=config.data.tokenizer_name,
-        max_seq_len=config.data.max_seq_len,
-        max_examples=config.eval_steps * config.micro_batch_size,
-        seed=config.data.seed,
-    )
-    
     return DataLoader(
-        val_dataset,
+        _make_val_dataset(config),
         batch_size=config.micro_batch_size,
         num_workers=0,  # 0 to prevent fork+socket deadlocks
         pin_memory=True,
