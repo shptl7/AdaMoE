@@ -240,6 +240,25 @@ class TestAdaptiveRouter:
         assert keep_counts[0] > keep_counts[3], \
             f"Critical expert should be kept more: {keep_counts}"
 
+    def test_uniform_dropout_ignores_criticality(self, small_config):
+        """uniform_dropout drops every expert at the same (mean) rate."""
+        router = AdaptiveRouter(
+            small_config, delta=0.5, use_expert_dropout=True, uniform_dropout=True,
+        )
+        router.set_criticality(torch.tensor([1.0, 0.5, 0.1, 0.0]))
+        router.train()
+        torch.manual_seed(0)
+
+        keep_counts = torch.zeros(4)
+        x = torch.randn(64, small_config.hidden_dim)
+        for _ in range(400):
+            keep_counts += router(x).expert_dropout_mask.float()
+
+        # Each expert kept with p = 1 - 0.5 * mean(1 - crit) = 0.7 -> ~280 of 400.
+        # Targeted dropout would keep experts 2/3 only ~220/~200 times. Experts 0/1
+        # are skipped: the "keep at least top_k" fallback force-keeps them.
+        assert (keep_counts[2:] - 280).abs().max() < 40, keep_counts
+
 
 # =============================================================================
 # Full AdaMoE Model Tests

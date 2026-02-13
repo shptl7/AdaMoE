@@ -69,7 +69,8 @@ class AdaMoEHyperparams:
     use_adaptive_capacity: bool = True
     use_modified_loss: bool = True
     use_expert_dropout: bool = True
-    
+    uniform_dropout: bool = False        # dropout not targeted by criticality (control)
+
     # Standard MoE params
     balance_coeff: float = 0.01
     capacity_factor: float = 1.25
@@ -123,6 +124,7 @@ class AdaptiveMoELayer(nn.Module):
             use_adaptive_capacity=hyperparams.use_adaptive_capacity,
             use_modified_loss=hyperparams.use_modified_loss,
             use_expert_dropout=hyperparams.use_expert_dropout,
+            uniform_dropout=hyperparams.uniform_dropout,
         )
         
         # Experts
@@ -358,7 +360,8 @@ class AdaMoETransformer(nn.Module):
         if self.hyperparams.use_criticality_bias: features.append("crit_bias")
         if self.hyperparams.use_adaptive_capacity: features.append("adapt_cap")
         if self.hyperparams.use_modified_loss: features.append("mod_loss")
-        if self.hyperparams.use_expert_dropout: features.append("expert_drop")
+        if self.hyperparams.use_expert_dropout:
+            features.append("expert_drop_uniform" if self.hyperparams.uniform_dropout else "expert_drop")
         print(f"  Active features: {', '.join(features) if features else 'NONE (baseline)'}")
     
     def _init_weights(self, module):
@@ -662,6 +665,8 @@ def create_adamoe_model(
         "no_dropout"    → No expert dropout regularization
         "crit_only"     → Only criticality estimator, no routing changes
         "baseline"      → All disabled (equivalent to standard MoE)
+        "uniform_drop"  → Full, but expert dropout is not criticality-targeted
+                          (control: is pruning robustness just dropout?)
     """
     if config is None:
         config = AdaMoEConfig()
@@ -709,8 +714,15 @@ def create_adamoe_model(
             use_modified_loss=False,
             use_expert_dropout=False,
         ),
+        "uniform_drop": AdaMoEHyperparams(
+            use_criticality_bias=True,
+            use_adaptive_capacity=True,
+            use_modified_loss=True,
+            use_expert_dropout=True,
+            uniform_dropout=True,
+        ),
     }
-    
+
     if variant not in variants:
         raise ValueError(f"Unknown variant '{variant}'. Choose from: {list(variants.keys())}")
     

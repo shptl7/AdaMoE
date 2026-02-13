@@ -1,6 +1,7 @@
 """Training entry point for AdaMoE (criticality-aware MoE).
 
-Variants: full, no_bias, no_capacity, no_loss, no_dropout, crit_only, baseline.
+Variants: full, no_bias, no_capacity, no_loss, no_dropout, crit_only, baseline,
+uniform_drop.
 
 Examples:
     # Full AdaMoE
@@ -29,7 +30,8 @@ def main():
     parser = argparse.ArgumentParser(description="AdaMoE Training")
     parser.add_argument("--variant", type=str, default="full",
                         choices=["full", "no_bias", "no_capacity",
-                                 "no_loss", "no_dropout", "crit_only", "baseline"])
+                                 "no_loss", "no_dropout", "crit_only", "baseline",
+                                 "uniform_drop"])
     args, remaining = parser.parse_known_args()
 
     sys.argv = [sys.argv[0]] + remaining

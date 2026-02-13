@@ -122,6 +122,7 @@ class AdaptiveRouter(nn.Module):
         use_adaptive_capacity: bool = True,
         use_modified_loss: bool = True,
         use_expert_dropout: bool = True,
+        uniform_dropout: bool = False,  # ablation control, see Step 5
     ):
         super().__init__()
         self.num_experts = config.num_experts
@@ -140,7 +141,8 @@ class AdaptiveRouter(nn.Module):
         self.use_adaptive_capacity = use_adaptive_capacity
         self.use_modified_loss = use_modified_loss
         self.use_expert_dropout = use_expert_dropout
-        
+        self.uniform_dropout = uniform_dropout
+
         # ── Standard gate ───────────────────────────────────────
         self.gate = nn.Linear(config.hidden_dim, config.num_experts, bias=False)
         nn.init.kaiming_uniform_(self.gate.weight, a=math.sqrt(5))
@@ -214,6 +216,10 @@ class AdaptiveRouter(nn.Module):
             # drop_prob_i = δ × (1 - criticality_i)
             # Critical experts: low drop prob. Non-critical: high drop prob.
             drop_probs = self.delta * (1.0 - crit)  # (num_experts,)
+            if self.uniform_dropout:
+                # Control for "is the pruning robustness just dropout?": same
+                # expected number of dropped experts, but not targeted by criticality.
+                drop_probs = drop_probs.mean().expand_as(drop_probs)
             drop_probs = drop_probs.clamp(0, 0.5)   # safety cap
             
             # Sample dropout mask: True = KEEP, False = DROP

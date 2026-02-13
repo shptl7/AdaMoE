@@ -622,7 +622,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", type=str, default="full",
                         choices=["full", "no_bias", "no_capacity",
-                                 "no_loss", "no_dropout", "crit_only", "baseline"])
+                                 "no_loss", "no_dropout", "crit_only", "baseline",
+                                 "uniform_drop"])
     args, remaining = parser.parse_known_args()
     
     # Pass remaining args to config parser
