@@ -259,6 +259,16 @@ class TestAdaptiveRouter:
         # are skipped: the "keep at least top_k" fallback force-keeps them.
         assert (keep_counts[2:] - 280).abs().max() < 40, keep_counts
 
+    def test_criticality_bias_applied_in_eval(self, small_config):
+        """The learned criticality bias must shape routing at eval, not just in training."""
+        router = AdaptiveRouter(small_config, use_criticality_bias=True, use_expert_dropout=False)
+        with torch.no_grad():
+            router.criticality_proj[2].bias.copy_(torch.tensor([10.0, 0.0, 0.0, 0.0]))
+        router.eval()
+
+        out = router(torch.randn(32, small_config.hidden_dim))
+        assert (out.expert_indices[:, 0] == 0).all()
+
 
 # =============================================================================
 # Full AdaMoE Model Tests

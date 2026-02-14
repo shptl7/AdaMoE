@@ -192,7 +192,10 @@ class AdaptiveRouter(nn.Module):
         logits = self.gate(x)  # (num_tokens, num_experts)
         
         # ── Step 2: Add criticality bias ────────────────────────
-        if self.use_criticality_bias and self.training:
+        # Applied in eval too: it is a deterministic learned term (unlike
+        # jitter/dropout), so dropping it at eval would evaluate a different
+        # router than the one that was trained.
+        if self.use_criticality_bias:
             # Project criticality scores into a routing bias
             # Shape: (num_experts,) → (num_experts,)
             crit_bias = self.criticality_proj(crit.unsqueeze(0)).squeeze(0)
