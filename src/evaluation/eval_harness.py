@@ -431,8 +431,11 @@ def evaluate_pruning_robustness(
     Strategies:
         - "least_critical": prune least-critical experts first (should be best)
         - "most_critical": prune most-critical first (should be worst)
-        - "random": prune randomly (baseline comparison)
-    
+        - "least_used": prune the least-routed experts first (training-time
+          traffic EMA), the standard frequency-based pruning baseline
+        - "random": prune randomly (baseline comparison); seed with
+          torch.manual_seed before the call
+
     The key hypothesis: AdaMoE should degrade LESS when pruning
     least-critical experts (because it's developed redundancy),
     but degrade MORE when pruning most-critical (because super
@@ -469,6 +472,10 @@ def evaluate_pruning_robustness(
                 elif strategy == "most_critical" and has_criticality:
                     snap = snapshots[layer.layer_idx]
                     _, sort_idx = snap.criticality_scores.sort(descending=True)
+                    prune_idx = sort_idx[:n_prune].tolist()
+                elif strategy == "least_used" and has_criticality:
+                    snap = snapshots[layer.layer_idx]
+                    _, sort_idx = snap.utilization.sort()
                     prune_idx = sort_idx[:n_prune].tolist()
                 else:  # random
                     prune_idx = torch.randperm(num_experts)[:n_prune].tolist()
