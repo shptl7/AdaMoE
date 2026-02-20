@@ -142,7 +142,10 @@ class AdaptiveRouter(nn.Module):
         self.use_modified_loss = use_modified_loss
         self.use_expert_dropout = use_expert_dropout
         self.uniform_dropout = uniform_dropout
-
+        # Eval-only expert pruning (set by eval_harness): bool (num_experts,),
+        # True = removed. A plain attribute, not a buffer, so checkpoints are unaffected.
+        self.pruned_mask = None
+        
         # ── Standard gate ───────────────────────────────────────
         self.gate = nn.Linear(config.hidden_dim, config.num_experts, bias=False)
         nn.init.kaiming_uniform_(self.gate.weight, a=math.sqrt(5))
@@ -205,6 +208,11 @@ class AdaptiveRouter(nn.Module):
         if self.training and self.jitter_noise > 0:
             noise = torch.randn_like(logits) * self.jitter_noise
             logits = logits + noise
+        
+        if self.pruned_mask is not None:
+            # Pruned experts leave the router entirely: tokens re-route to the
+            # best remaining top_k instead of losing that share of their output.
+            logits = logits.masked_fill(self.pruned_mask.to(logits.device), float("-inf"))
         
         # ── Step 4: Softmax → top-k selection ───────────────────
         router_probs = F.softmax(logits, dim=-1)
@@ -303,7 +311,12 @@ class AdaptiveRouter(nn.Module):
             If per_expert=True:  (num_experts,) tensor of capacities
             If per_expert=False: single int (standard uniform capacity)
         """
-        base_capacity = self.capacity_factor * num_tokens * self.top_k / self.num_experts
+        # Pruned experts take no tokens, so spread the budget over the remaining ones;
+        # otherwise the survivors overflow and token drops confound the pruning eval.
+        n_active = self.num_experts - (
+            int(self.pruned_mask.sum()) if self.pruned_mask is not None else 0
+        )
+        base_capacity = self.capacity_factor * num_tokens * self.top_k / n_active
         
         if not self.use_adaptive_capacity or not per_expert:
             return torch.full(

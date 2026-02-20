@@ -269,6 +269,17 @@ class TestAdaptiveRouter:
         out = router(torch.randn(32, small_config.hidden_dim))
         assert (out.expert_indices[:, 0] == 0).all()
 
+    def test_pruned_mask_reroutes_and_rescales_capacity(self, small_config):
+        """Pruned experts are never selected, and capacity is spread over the rest."""
+        router = AdaptiveRouter(small_config, use_adaptive_capacity=False)
+        router.eval()
+        full_cap = router.get_expert_capacity(256)[0].item()
+
+        router.pruned_mask = torch.tensor([True, False, True, False])
+        out = router(torch.randn(64, small_config.hidden_dim))
+        assert not torch.isin(out.expert_indices, torch.tensor([0, 2])).any()
+        assert router.get_expert_capacity(256)[0].item() == 2 * full_cap
+
 
 # =============================================================================
 # Full AdaMoE Model Tests

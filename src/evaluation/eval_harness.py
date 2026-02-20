@@ -421,6 +421,7 @@ def evaluate_pruning_robustness(
     max_prune: int = 4,
     max_batches: int = 100,
     strategy: str = "least_critical",
+    mode: str = "zero",
 ) -> dict:
     """
     Comprehensive expert pruning evaluation.
@@ -435,7 +436,13 @@ def evaluate_pruning_robustness(
           traffic EMA), the standard frequency-based pruning baseline
         - "random": prune randomly (baseline comparison); seed with
           torch.manual_seed before the call
-
+    
+    Modes:
+        - "zero": zero the pruned experts' weights; the router still sends
+          tokens to them, so those tokens lose that expert's share
+        - "mask": remove the pruned experts from the router, so tokens
+          re-route to the best remaining experts (how deployed pruning works)
+    
     The key hypothesis: AdaMoE should degrade LESS when pruning
     least-critical experts (because it's developed redundancy),
     but degrade MORE when pruning most-critical (because super
@@ -480,9 +487,14 @@ def evaluate_pruning_robustness(
                 else:  # random
                     prune_idx = torch.randperm(num_experts)[:n_prune].tolist()
                 
-                for e in prune_idx:
-                    for param in layer.ffn.experts.experts[e].parameters():
-                        param.zero_()
+                if mode == "mask":
+                    mask = torch.zeros(num_experts, dtype=torch.bool)
+                    mask[prune_idx] = True
+                    layer.ffn.router.pruned_mask = mask
+                else:
+                    for e in prune_idx:
+                        for param in layer.ffn.experts.experts[e].parameters():
+                            param.zero_()
         
         # Evaluate
         _, val_loader = create_dataloaders(config)
@@ -512,6 +524,7 @@ def evaluate_pruning_robustness(
         
         # Restore weights
         for layer in moe_layers:
+            layer.ffn.router.pruned_mask = None
             for e, expert in enumerate(layer.ffn.experts.experts):
                 key = f"{layer.layer_idx}_{e}"
                 for name, param in expert.named_parameters():
@@ -526,6 +539,7 @@ def evaluate_pruning_robustness(
     
     return {
         "strategy": strategy,
+        "mode": mode,
         "perplexities": results,
         "degradation_pct": degradation,
         "base_ppl": base_ppl,

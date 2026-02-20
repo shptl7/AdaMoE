@@ -105,3 +105,29 @@ class TestEvalHarness:
         imbalanced = torch.zeros(8)
         imbalanced[0] = 1.0
         assert _gini_coefficient(imbalanced).item() > 0.8
+
+    def test_pruning_mask_mode_changes_output_and_restores(self, small_config, tmp_path):
+        from contextlib import nullcontext
+
+        import numpy as np
+
+        from configs.train_config import TrainConfig
+        from src.evaluation.eval_harness import evaluate_pruning_robustness
+
+        for split in ("train", "val"):
+            np.random.default_rng(0).integers(0, 256, 4096, dtype=np.uint16).tofile(
+                tmp_path / f"{split}.bin")
+        config = TrainConfig(output_dir=str(tmp_path / "ckpt"), log_dir=str(tmp_path / "logs"))
+        config.data.dataset_name = str(tmp_path)
+        config.data.max_seq_len = 16
+        config.data.num_workers = 0
+        config.micro_batch_size = 2
+
+        torch.manual_seed(0)
+        model = create_adamoe_model(small_config, variant="baseline")
+        res = evaluate_pruning_robustness(
+            model, config, torch.device("cpu"), nullcontext(),
+            max_prune=2, max_batches=2, strategy="least_used", mode="mask",
+        )
+        assert res["perplexities"][2] != res["perplexities"][0]
+        assert all(layer.ffn.router.pruned_mask is None for layer in model.layers if layer.is_moe)
