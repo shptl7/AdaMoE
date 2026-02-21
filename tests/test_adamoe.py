@@ -358,7 +358,14 @@ class TestAdaMoETransformer:
                 f"Variant '{variant}' produced non-finite loss"
             assert out["logits"].shape == (2, 16, small_config.vocab_size), \
                 f"Variant '{variant}' wrong output shape"
-    
+
+    def test_delta_overrides_variant_dropout(self, small_config):
+        """delta sets every router's dropout strength; omitting it keeps the default."""
+        routers = lambda m: [layer.ffn.router for layer in m.layers if layer.is_moe]
+        assert all(r.delta == 0.3 for r in routers(create_adamoe_model(small_config, delta=0.3)))
+        # The override must not leak into the next model built from the same variant.
+        assert all(r.delta == 0.1 for r in routers(create_adamoe_model(small_config)))
+
     def test_routing_summary_has_criticality_fields(self, small_config, hyperparams):
         """get_routing_summary should include fields."""
         model = AdaMoETransformer(small_config, hyperparams)

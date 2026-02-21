@@ -218,6 +218,7 @@ def evaluate_pruning_robustness(
 def train_adamoe(
     config: Optional[TrainConfig] = None,
     variant: str = "full",
+    delta: Optional[float] = None,
 ) -> tuple:
     """
     Train the AdaMoE model.
@@ -244,7 +245,7 @@ def train_adamoe(
     # ── Model ───────────────────────────────────────────────────
     print(f"\n  Building AdaMoE model (variant={variant})...")
     model_config = AdaMoEConfig()
-    model = create_adamoe_model(model_config, variant=variant)
+    model = create_adamoe_model(model_config, variant=variant, delta=delta)
     model = model.to(device)
 
     # ── Optimizer (built BEFORE torch.compile so state-dicts round-trip) ──

@@ -70,7 +70,7 @@ class AdaMoEHyperparams:
     use_modified_loss: bool = True
     use_expert_dropout: bool = True
     uniform_dropout: bool = False        # dropout not targeted by criticality (control)
-
+    
     # Standard MoE params
     balance_coeff: float = 0.01
     capacity_factor: float = 1.25
@@ -653,6 +653,7 @@ class AdaMoETransformer(nn.Module):
 def create_adamoe_model(
     config: Optional[AdaMoEConfig] = None,
     variant: str = "full",
+    delta: Optional[float] = None,
 ) -> AdaMoETransformer:
     """
     Create AdaMoE model with a specific ablation variant.
@@ -667,6 +668,9 @@ def create_adamoe_model(
         "baseline"      → All disabled (equivalent to standard MoE)
         "uniform_drop"  → Full, but expert dropout is not criticality-targeted
                           (control: is pruning robustness just dropout?)
+    
+    delta, if given, overrides the variant's expert dropout strength. Dropout only
+    acts in training, so evaluation can rebuild the model without it.
     """
     if config is None:
         config = AdaMoEConfig()
@@ -722,9 +726,11 @@ def create_adamoe_model(
             uniform_dropout=True,
         ),
     }
-
+    
     if variant not in variants:
         raise ValueError(f"Unknown variant '{variant}'. Choose from: {list(variants.keys())}")
+    if delta is not None:
+        variants[variant].delta = delta
     
     return AdaMoETransformer(config, variants[variant])
 
