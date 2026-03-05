@@ -72,10 +72,10 @@ venv.bak/
 *.swp
 *.swo
 
-# Project specific
-checkpoints/
-eval_results/
-logs/
+# Project specific (root only: results/ holds committed experiment summaries)
+/checkpoints/
+/eval_results/
+/logs/
 wandb/
 
 # Process/design docs (local only)
