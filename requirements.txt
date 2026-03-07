@@ -18,6 +18,10 @@ plotly>=5.18.0
 altair>=5.2.0
 pandas>=2.1.0
 
+# Report tables and figures
+matplotlib>=3.8.0
+scipy>=1.11.0
+
 # Dev
 pytest>=8.0.0
 ruff>=0.2.0

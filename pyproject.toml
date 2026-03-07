@@ -35,12 +35,16 @@ dashboard = [
     "altair>=5.2.0",
     "pandas>=2.1.0",
 ]
+report = [
+    "matplotlib>=3.8.0",
+    "scipy>=1.11.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.2.0",
     "pre-commit>=3.6.0",
 ]
-all = ["adamoe[eval,dashboard,dev]"]
+all = ["adamoe[eval,dashboard,report,dev]"]
 
 [tool.ruff]
 line-length = 100
