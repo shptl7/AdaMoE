@@ -174,6 +174,18 @@ def control_table(reeval: dict) -> None:
                 rows, "Targeted and uniform dropout drop the same expected number of experts.")
 
 
+def ranking_table(reeval: dict) -> None:
+    order = [("baseline", 0.0, "Standard MoE"), ("no_dropout", 0.0, "AdaMoE, no dropout"),
+             ("full", 0.1, "AdaMoE, dropout 0.1"), ("uniform_drop", 0.1, "Uniform dropout 0.1"),
+             ("full", 0.5, "AdaMoE, dropout 0.5"), ("uniform_drop", 0.5, "Uniform dropout 0.5")]
+    rows = []
+    for variant, delta, label in order:
+        rs = reeval[(variant, delta)]
+        rows.append([label, len(rs), *(fmt([degradation(r, 2, ranking) for r in rs]) for ranking in RANKINGS)])
+    write_table("rankings", ["Model", "Seeds", *(f"+% {r.replace('_', '-')}, 2" for r in RANKINGS)],
+                rows, "Which experts to remove: percent perplexity increase with 2 of 8 removed per layer.")
+
+
 def load_finetune() -> dict[tuple[str, int], dict[str, list[float]]]:
     """Per (variant, prune): perplexity lists for each fine-tune budget column."""
     out = defaultdict(lambda: defaultdict(list))
@@ -185,15 +197,51 @@ def load_finetune() -> dict[tuple[str, int], dict[str, list[float]]]:
     return out
 
 
-def finetune_table(ft: dict) -> None:
+def finetune_table(ft: dict, reeval: dict) -> None:
     cols = ["ppl@0M", "ppl@10M", "ppl@20M", "ppl@40M"]
     rows = [[{"baseline": "Standard MoE", "full": "AdaMoE"}[v], k, *(fmt(ft[(v, k)][c], 2) for c in cols)]
             for v, k in sorted(ft)]
     p4 = welch_p(ft[("full", 4)]["ppl@40M"], ft[("baseline", 4)]["ppl@40M"])
     p2 = welch_p(ft[("full", 2)]["ppl@40M"], ft[("baseline", 2)]["ppl@40M"])
+    # Stronger dropout without any fine-tuning, against the fine-tuned models.
+    d5 = [pruned_ppl(r, 4) for r in reeval[("full", 0.5)]]
+    d2 = [pruned_ppl(r, 2) for r in reeval[("full", 0.2)]]
+    note = (f"After 40M tokens, AdaMoE vs standard MoE: 2 pruned p = {p2:.3f}, 4 pruned p = {p4:.4f}. "
+            f"Without fine-tuning, AdaMoE at delta 0.5 with 4 pruned ({st.mean(d5):.2f}) vs fine-tuned "
+            f"standard MoE: p = {welch_p(d5, ft[('baseline', 4)]['ppl@40M']):.3f}, vs fine-tuned AdaMoE "
+            f"(delta 0.1): p = {welch_p(d5, ft[('full', 4)]['ppl@40M']):.3f}. AdaMoE at delta 0.2 with "
+            f"2 pruned ({st.mean(d2):.2f}) vs fine-tuned standard MoE: "
+            f"p = {welch_p(d2, ft[('baseline', 2)]['ppl@40M']):.3f}.")
     write_table("finetune", ["Model", "Experts pruned", "No fine-tune", "10M tokens", "20M tokens",
-                             "40M tokens"], rows,
-                f"After 40M tokens, AdaMoE vs standard MoE: 2 pruned p = {p2:.3f}, 4 pruned p = {p4:.4f}.")
+                             "40M tokens"], rows, note)
+
+
+def stability_table() -> None:
+    """When does each layer's set of 4 least-critical experts stop changing?"""
+    labels = {"adamoe_baseline_s42": "Standard MoE", "adamoe_no_dropout_s42": "AdaMoE, no dropout",
+              "adamoe_uniform_drop_s42": "Uniform dropout 0.1", "adamoe_full_s42": "AdaMoE, dropout 0.1",
+              "adamoe_full_d0.5_s42": "AdaMoE, dropout 0.5"}
+    rows = []
+    for run, label in labels.items():
+        lines = (RESULTS / "logs" / run / "criticality_logs.jsonl").read_text().splitlines()
+        entries = [json.loads(line) for line in lines]
+        layers = sorted(k for k in entries[-1] if k.startswith("layer_"))
+
+        def bottom4(entry: dict, layer: str) -> set[int]:
+            c = entry[layer]["criticality"]
+            return set(sorted(range(len(c)), key=lambda i: c[i])[:4])
+
+        final = {layer: bottom4(entries[-1], layer) for layer in layers}
+        last_change = [max([e["step"] for e in entries if bottom4(e, layer) != final[layer]],
+                           default=entries[0]["step"]) for layer in layers]
+        at_1000 = min(entries, key=lambda e: abs(e["step"] - 1000))
+        overlap = sum(len(bottom4(at_1000, layer) & final[layer]) for layer in layers) / (4 * len(layers))
+        rows.append([label, *last_change, f"{overlap:.2f}"])
+    write_table("ranking_stability",
+                ["Run (seed 42)", *(f"Last change, {layer.replace('_', ' ')}" for layer in layers),
+                 "Overlap with final set at step 1000"],
+                rows, "Step after which the set of 4 least-critical experts never changes again. "
+                "Logs are sampled every 40 steps.")
 
 
 def style_axes(ax) -> None:
@@ -355,7 +403,9 @@ def main() -> None:
     ablation_table(reeval)
     delta_table(reeval)
     control_table(reeval)
-    finetune_table(ft)
+    ranking_table(reeval)
+    finetune_table(ft, reeval)
+    stability_table()
 
     fig_pruning(reeval)
     fig_delta(reeval)

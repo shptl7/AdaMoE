@@ -1,4 +1,4 @@
-After 40M tokens, AdaMoE vs standard MoE: 2 pruned p = 0.123, 4 pruned p = 0.0075.
+After 40M tokens, AdaMoE vs standard MoE: 2 pruned p = 0.123, 4 pruned p = 0.0075. Without fine-tuning, AdaMoE at delta 0.5 with 4 pruned (38.71) vs fine-tuned standard MoE: p = 0.053, vs fine-tuned AdaMoE (delta 0.1): p = 0.071. AdaMoE at delta 0.2 with 2 pruned (37.31) vs fine-tuned standard MoE: p = 0.033.
 
 | Model | Experts pruned | No fine-tune | 10M tokens | 20M tokens | 40M tokens |
 |---|---|---|---|---|---|
