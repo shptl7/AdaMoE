@@ -1,0 +1,322 @@
+% LaTeX version of TECHNICAL_REPORT.md. Figures are read from ../assets/;
+% for an arXiv upload, copy them next to this file and drop the graphicspath line.
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[numbers]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../assets/}}
+
+\newcommand{\pmstd}[2]{#1\,$\pm$\,#2}
+
+\title{AdaMoE: Criticality-Targeted Expert Dropout Makes\\Mixture-of-Experts Models Prunable Without Fine-Tuning}
+\author{Shrey Patel}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Mixture-of-Experts (MoE) language models are costly to serve because every expert has to sit in memory, even though some experts matter far more than others. This report asks whether training can make the unimportant experts both identifiable and removable by the time training ends, so that pruning needs no fine-tuning. AdaMoE estimates each expert's criticality online, as an EMA of its gradient magnitude divided by an EMA of its utilization, and feeds the estimate into four mechanisms: a routing bias, adaptive capacity, a criticality-weighted balance loss, and expert dropout that drops less critical experts more often. On a 59.5M-parameter MoE (31.2M active per token) trained on 387M tokens of SlimPajama, removing the 2 least-critical of 8 experts in every MoE layer raises validation perplexity by 4.7\% for AdaMoE against 25.5\% for a standard MoE (3 seeds, $p = 0.0001$), at a cost of 1.4\% in unpruned perplexity. Ablations show that the targeted dropout accounts for the whole effect; the other three mechanisms have no measurable effect on pruning. The dropout strength $\delta$ acts as a dial: at $\delta = 0.5$, removing half of the experts costs 2.6\%, and the pruned model (38.71) is better than a pruned standard MoE after 40M tokens of fine-tuning (39.49, $p = 0.053$), at the price of 6.8\% higher unpruned perplexity. A control with uniform dropout at the same rate shows that the targeting matters: it reaches 41.27 with half of the experts removed.
+\end{abstract}
+
+\section{Introduction}
+
+Sparse MoE layers let a model hold many more parameters than it uses per token. The memory cost does not shrink with sparsity, though: every expert must be resident to serve any token. Expert pruning addresses this, but many methods are applied after training and need either a search over which experts to keep or fine-tuning to repair the damage. Recent work on ``super experts'' \citep{su2026superexperts} shows that importance is highly concentrated: pruning 3 particular experts out of 6,144 in Qwen3-30B-A3B makes the model produce repetitive, uninformative output, which means experts differ widely in how much they matter.
+
+If importance is that uneven, a model could be trained to make the uneven split explicit: concentrate the work in a few critical experts and keep the rest redundant enough to delete. LayerDrop \citep{fan2020layerdrop} did this for whole transformer layers: training with layer-level dropout let layers be removed at inference without fine-tuning. This report applies the same idea at the level of experts, with the drop probability set per expert by an online estimate of how critical that expert is.
+
+The project began as a broader method for protecting critical experts, with four mechanisms driven by the criticality estimate. The experiments narrowed it down: only the targeted expert dropout matters for pruning. The contributions are:
+\begin{enumerate}
+  \item A from-scratch implementation of a top-2 MoE transformer with an online per-expert criticality estimator and four criticality-driven mechanisms, each of which can be switched off for ablation.
+  \item A controlled study at small scale (3 seeds, 387M tokens per run) showing that criticality-targeted expert dropout reduces the cost of removing 2 of 8 experts per layer from 25.5\% to 4.7\%, with the other three mechanisms contributing nothing measurable.
+  \item A sweep of the dropout strength $\delta$ that maps the trade-off between unpruned perplexity and prunability, and a matched-rate uniform dropout control showing that the targeting, not just the dropout, makes the least-critical experts expendable.
+  \item A comparison against pruning followed by fine-tuning, showing how many fine-tuning tokens a standard MoE needs to catch up.
+\end{enumerate}
+
+\section{Related Work}
+
+\paragraph{Mixture-of-Experts.} Sparsely gated MoE layers \citep{shazeer2017moe} route each token to a few of many expert networks. GShard \citep{lepikhin2021gshard} and the Switch Transformer \citep{fedus2022switch} scaled the approach and introduced the auxiliary load-balancing loss and expert capacity that this implementation also uses. Expert Choice routing \citep{zhou2022expertchoice} lets experts pick tokens instead, which balances load by construction. DeepSeekMoE \citep{dai2024deepseekmoe} splits experts more finely and adds always-active shared experts to push experts to specialize. All of these treat experts symmetrically during training; AdaMoE instead treats them according to an online estimate of their importance.
+
+\paragraph{Expert importance and pruning.} \citet{lu2024notallexperts} prune experts after training by choosing the subset that best reconstructs each layer's output, and skip experts dynamically at inference. \citet{chen2022taskpruning} prune experts during task-specific fine-tuning, progressively dropping the less useful ones until a single expert remains. \citet{su2026superexperts} identify super experts through extreme activation outliers and show that removing them collapses the model. AdaMoE differs in when it acts: it changes pretraining so that pruning afterwards needs neither a search nor fine-tuning.
+
+\paragraph{Structured dropout for prunability.} Dropout \citep{srivastava2014dropout} regularizes by randomly removing units. LayerDrop \citep{fan2020layerdrop} removes whole layers during training and shows that the resulting model can be pruned to shallower sub-networks at inference without fine-tuning. Expert dropout in AdaMoE is the MoE counterpart, with one difference: the drop probability is not uniform but tied to each expert's criticality.
+
+\section{Method}
+
+\subsection{Base model}
+
+The base model is a decoder-only transformer with rotary position embeddings \citep{su2021roformer}, SwiGLU feed-forward blocks \citep{shazeer2020glu}, RMSNorm \citep{zhang2019rmsnorm} in a pre-norm layout, and an LM head tied to the token embeddings. Layers 2 to 5 of the 8 layers are MoE layers with 8 experts, each a SwiGLU block of the same size as the dense FFN, and top-2 routing. Routing uses a softmax gate with jitter noise (0.1) during training, a per-expert capacity of $1.25 \cdot Nk/E$ tokens, and the standard auxiliary balance loss (coefficient 0.01). The criticality machinery below is added on top of this standard MoE, and every part of it can be switched off; with all of it off the model is numerically a standard MoE, which serves as the baseline.
+
+\subsection{Online criticality estimator}
+
+For each expert $i$ in each MoE layer, a backward hook captures the norm of the gradient of the loss with respect to the expert's output. The estimator keeps bias-corrected exponential moving averages (decay 0.999) of this gradient norm, $g_i$, and of the expert's share of routed traffic, $u_i$, and defines
+\begin{equation}
+  c_i = \frac{g_i}{u_i + 10^{-8}},
+\end{equation}
+followed by min-max normalization within the layer, so scores lie in $[0, 1]$. An expert is critical if the loss is sensitive to its output relative to how much traffic it handles. For the first 200 updates all scores are fixed at 1, so the mechanisms below stay inactive until the estimates settle. Experts more than 1.5 standard deviations above the layer mean are flagged as super experts for logging.
+
+\subsection{Criticality-driven mechanisms}
+
+\begin{enumerate}
+  \item \textbf{Routing bias.} A small MLP (8 to 16 to 8) maps the layer's criticality vector to an additive bias on the router logits. It is initialized to zero and learned with the rest of the model, and it is applied at evaluation as well as in training.
+  \item \textbf{Adaptive capacity.} $\mathrm{cap}_i = C \cdot (Nk/E) \cdot (1 + \beta c_i)$ with $\beta = 0.3$, so critical experts accept more tokens before overflow.
+  \item \textbf{Criticality-weighted balance loss.} $L_{\mathrm{bal}} = \alpha E \sum_i w_i f_i p_i$ with $w_i = 1/(1 + \gamma c_i)$ and $\gamma = 1$, so imbalance toward critical experts is penalized less.
+  \item \textbf{Targeted expert dropout.} In each training forward pass, each expert in each MoE layer is dropped independently with probability $p_i = \delta (1 - c_i)$, capped at 0.5, with $\delta = 0.1$ by default. At least $k$ experts are always kept. A token that was routed to a dropped expert loses that expert's gate weight, and its remaining gate weights are renormalized. The least critical expert in a layer is dropped with probability $\delta$ and the most critical one is never dropped.
+\end{enumerate}
+
+The \textbf{uniform dropout control} uses the same expected number of dropped experts but gives every expert the same probability, the layer mean of $\delta (1 - c_i)$. It isolates the effect of targeting from the effect of dropout itself.
+
+\subsection{Pruning at evaluation}
+
+Pruning removes $k$ of the 8 experts in every MoE layer, chosen by one of four rankings: least-critical (the method's ranking), least-used (lowest traffic EMA, the usual frequency heuristic), most-critical (a stress test), and random (averaged over 5 draws). Two pruning modes are evaluated. \emph{Mask mode} removes the pruned experts from the router: their logits are set to $-\infty$, tokens re-route to their best remaining experts, and capacity is spread over the survivors. This is how a deployed pruned model behaves, and all headline numbers use it. \emph{Zero mode} zeroes the pruned experts' weights but leaves the router unchanged, so tokens routed to a pruned expert lose that share of their output. It is harsher and is reported for completeness.
+
+Removing 2 experts per layer saves 9.4M parameters (16\% of the model) and removing 4 saves 18.9M (32\%): each expert has $3 \times 384 \times 1024 \approx 1.18$M parameters. Compute per token does not change, since every token still uses 2 experts.
+
+\section{Experimental Setup}
+
+\paragraph{Data.} 1B training tokens and 5M validation tokens from the SlimPajama-6B subset hosted on Hugging Face as \url{DKYoon/SlimPajama-6B}, tokenized once with the Llama 2 tokenizer (32K vocabulary, via the ungated TinyLlama copy) into flat uint16 files. Training samples random 512-token windows from the training file, with the window sequence seeded by the run seed.
+
+\paragraph{Models.} Hidden size 384, 6 attention heads, FFN size 1024, 8 layers, context 512, vocabulary 32,000. The MoE models have 59.5M total and 31.2M active parameters per token; the dense model, with every layer dense, has 26.5M.
+
+\paragraph{Training.} Every run uses the same token budget of 387,383,296 tokens: 5,911 optimizer steps of 65,536 tokens (micro-batch 32 $\times$ 4 accumulation steps $\times$ 512). AdamW ($\beta = 0.9, 0.95$, weight decay 0.1, gradient clipping 1.0), peak learning rate $3 \times 10^{-4}$ with 295 warmup steps and cosine decay to $3 \times 10^{-5}$, bf16 mixed precision. Four runs at a time trained in parallel on a Kaggle machine with 4 NVIDIA L4 GPUs, one run per GPU, at 42K to 45K tokens per second, or about 2.5 hours per run. The four runs of the second batch (no\_bias seed 42, no\_capacity seed 42, no\_loss seed 42, AdaMoE seed 43) trained on 384,630,784 tokens, 0.7\% fewer, before the budget was pinned.
+
+\paragraph{Evaluation.} Validation perplexity uses 200 batches of $32 \times 512$ tokens (3.3M tokens). Pruning curves use 100 batches (1.6M tokens) per point. Pruning percentages are relative to each run's own unpruned perplexity on the same batches. Results are mean $\pm$ standard deviation over seeds 42, 43 and 44 unless stated otherwise; $\delta = 0.05$, $\delta = 0.3$ and uniform dropout at $\delta = 0.2$ have one seed each, and the dense model has one. $p$-values are two-sided Welch $t$-tests over per-seed values.
+
+\paragraph{Reproducibility.} Every result in this report comes from the per-run files in \texttt{results/} of the code repository. The tables, $p$-values and figures are generated from them by \url{scripts/make_report_figures.py}.
+
+\section{Results}
+
+\subsection{Targeted dropout makes the least-critical experts removable}
+
+\begin{table}[ht]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccccc}
+\toprule
+Model & Seeds & Total (M) & Active (M) & Val PPL & +\% 2 pruned & +\% 4 pruned & +\% 2 pruned (zero) \\
+\midrule
+Dense & 1 & 26.5 & 26.5 & 40.25 & n/a & n/a & n/a \\
+Standard MoE & 3 & 59.5 & 31.2 & \pmstd{35.34}{0.20} & \pmstd{25.5}{0.9} & \pmstd{86.5}{4.7} & \pmstd{33.9}{1.9} \\
+AdaMoE, no dropout & 3 & 59.5 & 31.2 & \pmstd{35.37}{0.08} & \pmstd{20.0}{2.3} & \pmstd{72.2}{2.8} & \pmstd{24.4}{2.9} \\
+AdaMoE & 3 & 59.5 & 31.2 & \pmstd{35.84}{0.10} & \pmstd{4.7}{0.3} & \pmstd{17.7}{1.2} & \pmstd{7.2}{0.6} \\
+\bottomrule
+\end{tabular}}
+\caption{Least-critical pruning, mask mode unless marked. AdaMoE vs standard MoE with 2 pruned: $p = 0.0001$.}
+\label{tab:main}
+\end{table}
+
+Both MoE models beat the dense model (35.34 against 40.25), though the dense model also has fewer active parameters (26.5M against 31.2M). Removing the 2 least-critical experts per layer costs a standard MoE 25.5\% and AdaMoE 4.7\%; removing 4 costs 86.5\% and 17.7\%. AdaMoE pays for this with 1.4\% higher unpruned perplexity (35.84 against 35.34). Without its dropout, AdaMoE behaves almost like the standard MoE (20.0\% with 2 pruned).
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.75\linewidth]{pruning_robustness.png}
+\caption{Perplexity increase as the least-critical experts are removed (mask mode, mean $\pm$ std over 3 seeds).}
+\label{fig:pruning}
+\end{figure}
+
+\subsection{Ablations: only the dropout matters}
+
+\begin{table}[ht]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+Variant & Seeds & Val PPL & +\% least-crit., 2 & +\% least-crit., 4 & +\% random, 2 & +\% most-crit., 2 \\
+\midrule
+Standard MoE (all off) & 3 & \pmstd{35.34}{0.20} & \pmstd{25.5}{0.9} & \pmstd{86.5}{4.7} & \pmstd{33.1}{0.8} & \pmstd{39.9}{6.0} \\
+AdaMoE (all on) & 3 & \pmstd{35.84}{0.10} & \pmstd{4.7}{0.3} & \pmstd{17.7}{1.2} & \pmstd{16.1}{3.7} & \pmstd{38.5}{2.2} \\
+without routing bias & 2 & \pmstd{35.77}{0.12} & \pmstd{5.1}{0.2} & \pmstd{19.1}{1.7} & \pmstd{18.2}{4.3} & \pmstd{38.4}{3.3} \\
+without adaptive capacity & 2 & \pmstd{35.97}{0.11} & \pmstd{4.5}{0.2} & \pmstd{17.9}{0.8} & \pmstd{14.9}{3.6} & \pmstd{36.5}{3.7} \\
+without modified loss & 3 & \pmstd{35.79}{0.09} & \pmstd{5.7}{0.6} & \pmstd{22.1}{2.1} & \pmstd{14.0}{1.7} & \pmstd{33.1}{1.4} \\
+without expert dropout & 3 & \pmstd{35.37}{0.08} & \pmstd{20.0}{2.3} & \pmstd{72.2}{2.8} & \pmstd{33.1}{2.3} & \pmstd{50.8}{6.8} \\
+dropout not targeted (uniform) & 3 & \pmstd{35.88}{0.03} & \pmstd{8.0}{0.5} & \pmstd{23.8}{1.0} & \pmstd{10.8}{1.0} & \pmstd{13.7}{1.4} \\
+\bottomrule
+\end{tabular}}
+\caption{Mask mode. Random pruning is averaged over 5 draws per seed.}
+\label{tab:ablations}
+\end{table}
+
+Removing the routing bias, adaptive capacity or modified loss leaves the cost of pruning 2 experts between 4.5\% and 5.7\%, within about one point of the full model. Removing the dropout raises it to 20.0\%. The three non-dropout mechanisms were designed to protect critical experts, and on this evidence they do not help pruning; they are kept in the code for completeness but are not part of the result. Making the dropout uniform instead of targeted raises the cost to 8.0\%, which Section~\ref{sec:control} examines at a stronger setting.
+
+\subsection{Dropout strength trades unpruned quality for prunability}
+
+\begin{table}[ht]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+Dropout & $\delta$ & Seeds & Val PPL & PPL, 2 pruned & +\%, 2 pruned & PPL, 4 pruned & +\%, 4 pruned \\
+\midrule
+targeted & 0.0 & 3 & \pmstd{35.37}{0.08} & \pmstd{42.43}{0.84} & \pmstd{20.0}{2.3} & \pmstd{60.92}{1.05} & \pmstd{72.2}{2.8} \\
+targeted & 0.05 & 1 & 35.66 & 38.11 & 6.7 & 44.64 & 25.0 \\
+targeted & 0.1 & 3 & \pmstd{35.84}{0.10} & \pmstd{37.53}{0.22} & \pmstd{4.7}{0.3} & \pmstd{42.20}{0.52} & \pmstd{17.7}{1.2} \\
+targeted & 0.2 & 3 & \pmstd{36.35}{0.04} & \pmstd{37.31}{0.13} & \pmstd{2.6}{0.2} & \pmstd{40.09}{0.52} & \pmstd{10.2}{1.3} \\
+targeted & 0.3 & 1 & 36.89 & 37.66 & 1.9 & 39.24 & 6.2 \\
+targeted & 0.5 & 3 & \pmstd{37.73}{0.03} & \pmstd{37.77}{0.01} & \pmstd{0.1}{0.1} & \pmstd{38.71}{0.02} & \pmstd{2.6}{0.1} \\
+uniform & 0.1 & 3 & \pmstd{35.88}{0.03} & \pmstd{38.77}{0.12} & \pmstd{8.0}{0.5} & \pmstd{44.46}{0.37} & \pmstd{23.8}{1.0} \\
+uniform & 0.2 & 1 & 36.42 & 38.67 & 6.1 & 42.96 & 17.9 \\
+uniform & 0.5 & 3 & \pmstd{37.80}{0.24} & \pmstd{38.94}{0.20} & \pmstd{2.9}{0.2} & \pmstd{41.51}{0.14} & \pmstd{9.8}{1.0} \\
+\bottomrule
+\end{tabular}}
+\caption{Mask mode, least-critical pruning. Targeted at $\delta = 0$ is AdaMoE without dropout.}
+\label{tab:delta}
+\end{table}
+
+Each increase in $\delta$ raises unpruned perplexity and lowers the cost of pruning. What matters in deployment is the perplexity after pruning, and the best $\delta$ depends on how much is pruned. With 2 experts removed per layer, $\delta = 0.1$ and $\delta = 0.2$ are statistically tied (37.53 against 37.31, $p = 0.23$), and $\delta = 0.5$ is slightly worse than $\delta = 0.2$ (37.77, $p = 0.025$); with its lower unpruned perplexity, $\delta = 0.1$ is the better choice for light pruning. With 4 removed, perplexity keeps improving up to $\delta = 0.5$ (38.71, against 40.09 at $\delta = 0.2$, $p = 0.044$, and 42.20 at $\delta = 0.1$, $p = 0.007$). At $\delta = 0.5$, removing half the experts costs 2.6\%, with almost no variation across seeds. The price is an unpruned perplexity 6.8\% above the standard MoE (37.73 against 35.34).
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{delta_tradeoff.png}
+\caption{Unpruned against pruned perplexity for each dropout strength (labels give $\delta$).}
+\label{fig:delta}
+\end{figure}
+
+\subsection{Targeting matters at a matched drop rate}
+\label{sec:control}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{clccc}
+\toprule
+$\delta$ & Ranking (4 removed) & Targeted PPL & Uniform PPL & $p$ \\
+\midrule
+0.1 & unpruned & \pmstd{35.84}{0.10} & \pmstd{35.88}{0.03} & 0.494 \\
+0.1 & least-critical & \pmstd{42.20}{0.52} & \pmstd{44.46}{0.37} & 0.0051 \\
+0.1 & least-used & \pmstd{42.24}{0.46} & \pmstd{44.40}{0.83} & 0.0272 \\
+0.1 & random & \pmstd{52.68}{0.87} & \pmstd{47.47}{0.69} & 0.0015 \\
+0.1 & most-critical & \pmstd{64.78}{1.59} & \pmstd{50.00}{2.15} & 0.0010 \\
+\midrule
+0.5 & unpruned & \pmstd{37.73}{0.03} & \pmstd{37.80}{0.24} & 0.665 \\
+0.5 & least-critical & \pmstd{38.71}{0.02} & \pmstd{41.51}{0.14} & 0.0006 \\
+0.5 & least-used & \pmstd{38.71}{0.02} & \pmstd{41.27}{0.31} & 0.0045 \\
+0.5 & random & \pmstd{48.98}{2.02} & \pmstd{41.99}{0.19} & 0.0258 \\
+0.5 & most-critical & \pmstd{68.01}{7.38} & \pmstd{42.57}{0.74} & 0.0259 \\
+\bottomrule
+\end{tabular}
+\caption{Targeted and uniform dropout drop the same expected number of experts. Mask mode.}
+\label{tab:control}
+\end{table}
+
+At the same drop rate the two models have the same unpruned perplexity (37.73 against 37.80 at $\delta = 0.5$, $p = 0.67$), so the comparison is clean. With half of the experts removed by a ranking, targeted dropout reaches 38.71, while the best ranking for uniform dropout reaches 41.27 ($p = 0.005$). The two kinds of dropout make different experts expendable. Targeted dropout makes the low-criticality experts almost free to remove and leaves the top experts essential: removing the 4 most critical costs 80\%. Uniform dropout makes every expert about equally removable, at 9\% to 13\% for 4 experts whichever are chosen. Uniform dropout is the safer choice when experts must be removed without a ranking; when a ranking is available, targeted dropout is clearly better.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{targeted_vs_uniform.png}
+\caption{Cost of removing 4 of 8 experts per layer under each ranking.}
+\label{fig:control}
+\end{figure}
+
+\subsection{Pruning without fine-tuning against pruning with it}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lcccccc}
+\toprule
+Model & Pruned & No fine-tune & 10M tokens & 20M tokens & 40M tokens \\
+\midrule
+Standard MoE & 0 & \pmstd{35.34}{0.20} & \pmstd{36.15}{0.20} & \pmstd{35.81}{0.18} & \pmstd{35.01}{0.19} \\
+Standard MoE & 2 & \pmstd{44.34}{0.23} & \pmstd{38.72}{0.26} & \pmstd{37.86}{0.24} & \pmstd{36.74}{0.24} \\
+Standard MoE & 4 & \pmstd{65.76}{1.41} & \pmstd{42.90}{0.40} & \pmstd{41.12}{0.35} & \pmstd{39.49}{0.33} \\
+AdaMoE & 0 & \pmstd{35.84}{0.10} & \pmstd{36.63}{0.11} & \pmstd{36.29}{0.11} & \pmstd{35.49}{0.10} \\
+AdaMoE & 2 & \pmstd{37.49}{0.22} & \pmstd{37.77}{0.17} & \pmstd{37.30}{0.18} & \pmstd{36.41}{0.15} \\
+AdaMoE & 4 & \pmstd{42.12}{0.56} & \pmstd{40.19}{0.29} & \pmstd{39.35}{0.28} & \pmstd{38.23}{0.23} \\
+\bottomrule
+\end{tabular}
+\caption{Val PPL after pruning (mask mode, least-critical) and fine-tuning on fresh training tokens. AdaMoE is $\delta = 0.1$.}
+\label{tab:finetune}
+\end{table}
+
+Each pruned checkpoint was fine-tuned for up to 40M tokens (about 10\% of the training budget) with a fresh warmup (50 steps) to a learning rate of $10^{-4}$ and cosine decay to $3 \times 10^{-5}$. The unpruned rows are a control: their perplexity first rises by about 2\% at 10M tokens because of the learning-rate re-warm, then ends about 1\% lower than before because the extra tokens are extra training. A pruned standard MoE catches up with AdaMoE pruned without fine-tuning after 20M to 40M tokens with 2 experts removed, and 10M to 20M tokens with 4 removed. With equal fine-tuning, AdaMoE stays ahead: 36.41 against 36.74 with 2 removed ($p = 0.12$) and 38.23 against 39.49 with 4 removed ($p = 0.0075$). AdaMoE trained with $\delta = 0.5$ and pruned of 4 experts reaches 38.71 with no fine-tuning, lower than the standard MoE after 40M tokens (39.49, $p = 0.053$) and close to AdaMoE at $\delta = 0.1$ after 40M tokens (38.23, $p = 0.071$). With 2 experts removed, fine-tuning still wins: the standard MoE after 40M tokens (36.74) beats AdaMoE at $\delta = 0.2$ without fine-tuning (37.31, $p = 0.033$). The fine-tuning runs evaluate pruned perplexity on 200 batches and the pruning curves on 100; on the checkpoints both measure, the unpruned values match exactly and the pruned values agree within 0.3\%.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{finetune_recovery.png}
+\caption{Perplexity after pruning as a function of fine-tuning tokens. The dashed line is AdaMoE at $\delta = 0.5$, pruned, without fine-tuning.}
+\label{fig:finetune}
+\end{figure}
+
+\subsection{Zero mode against mask mode}
+
+Zero mode, which leaves the router unchanged, is harsher than mask mode for every model: removing 2 experts costs 33.9\% instead of 25.5\% for the standard MoE and 7.2\% instead of 4.7\% for AdaMoE (Table~\ref{tab:main}). The ordering of the models is the same in both modes.
+
+\section{Analysis}
+
+\subsection{Which experts to remove}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lccccc}
+\toprule
+Model & Seeds & least-critical & least-used & random & most-critical \\
+\midrule
+Standard MoE & 3 & \pmstd{25.5}{0.9} & \pmstd{40.5}{3.1} & \pmstd{33.1}{0.8} & \pmstd{39.9}{6.0} \\
+AdaMoE, no dropout & 3 & \pmstd{20.0}{2.3} & \pmstd{20.0}{2.3} & \pmstd{33.1}{2.3} & \pmstd{50.8}{6.8} \\
+AdaMoE, dropout 0.1 & 3 & \pmstd{4.7}{0.3} & \pmstd{5.0}{0.3} & \pmstd{16.1}{3.7} & \pmstd{38.5}{2.2} \\
+Uniform dropout 0.1 & 3 & \pmstd{8.0}{0.5} & \pmstd{7.7}{0.3} & \pmstd{10.8}{1.0} & \pmstd{13.7}{1.4} \\
+AdaMoE, dropout 0.5 & 3 & \pmstd{0.1}{0.1} & \pmstd{0.1}{0.1} & \pmstd{11.7}{4.0} & \pmstd{54.0}{13.7} \\
+Uniform dropout 0.5 & 3 & \pmstd{2.9}{0.2} & \pmstd{2.8}{0.1} & \pmstd{3.8}{0.5} & \pmstd{4.8}{1.3} \\
+\bottomrule
+\end{tabular}
+\caption{Percent perplexity increase with 2 of 8 experts removed per layer, by ranking (mask mode).}
+\label{tab:rankings}
+\end{table}
+
+In a standard MoE, criticality is a much better pruning ranking than usage: removing the 2 least-used experts costs 40.5\%, worse than removing 2 at random (33.1\%), while removing the 2 least-critical costs 25.5\%. This suggests that rarely used experts in a standard MoE are not unimportant: per token, they can matter a great deal. In every model trained with the criticality-driven mechanisms, the least-used and least-critical rankings agree almost exactly. A plausible reason is that the mechanisms steer traffic away from low-criticality experts, so traffic and criticality come to rank experts the same way. Criticality therefore matters in two places: as a ranking for a model trained without it, and as the training signal that decides which experts become expendable.
+
+\subsection{How criticality evolves during training}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{criticality_evolution.png}
+\caption{Criticality of each expert in MoE layer 3 during training (seed 42). Rows are sorted by final criticality. The first 200 updates are fixed at 1 by the warmup.}
+\label{fig:criticality}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lccccc}
+\toprule
+Run (seed 42) & Layer 2 & Layer 3 & Layer 4 & Layer 5 & Overlap at step 1000 \\
+\midrule
+Standard MoE & 2650 & 610 & 850 & 1610 & 0.88 \\
+AdaMoE, no dropout & 5850 & 5330 & 970 & 5850 & 0.88 \\
+Uniform dropout 0.1 & 5850 & 5810 & 5570 & 5810 & 0.75 \\
+AdaMoE, dropout 0.1 & 1170 & 1130 & 4730 & 2530 & 0.69 \\
+AdaMoE, dropout 0.5 & 90 & 50 & 1010 & 290 & 0.94 \\
+\bottomrule
+\end{tabular}
+\caption{Training step after which each layer's set of 4 least-critical experts never changes again, and the overlap of that set with the final one at step 1000 (logs sampled every 40 steps).}
+\label{tab:stability}
+\end{table}
+
+With strong targeted dropout the split into critical and expendable experts forms almost at once: at $\delta = 0.5$ the 4 least-critical experts in each layer are fixed by step 1,010 at the latest, and by step 290 in three of the four layers, with near-zero criticality from then on (Figure~\ref{fig:criticality}, right). In the other runs the set still changes after step 1,000 in at least one layer, and under uniform dropout it keeps changing until the end of training. A plausible reading is a feedback loop: targeted dropout removes low-criticality experts more often, the model learns not to rely on them, and their criticality stays low. This is a single seed with logs sampled every 40 steps, so it is an observation rather than an established mechanism, but it suggests the pruning decision could be made well before training ends.
+
+\section{Discussion}
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item \textbf{Scale.} All runs use a 59.5M-parameter model with 8 experts per layer, trained on 387M tokens. Whether the effect holds for larger models, more experts or fine-grained experts is untested.
+  \item \textbf{Perplexity only.} No downstream benchmarks were run; at this scale most of them sit near chance.
+  \item \textbf{Memory, not compute.} Pruning experts reduces the parameters that must be stored (by 16\% or 32\% here) but not the compute per token, since every token still uses 2 experts.
+  \item \textbf{Seeds.} The main comparisons use 3 seeds; $\delta = 0.05$, $\delta = 0.3$ and uniform dropout at $\delta = 0.2$ use one. The $p$-values come from 3 seeds per side and should be read as indicative.
+  \item \textbf{Untested alternative.} Dropout targeted by usage instead of criticality was not tested. Since the two rankings largely agree in models trained with these mechanisms, it may work similarly.
+  \item \textbf{Unpruned cost.} Strong dropout costs unpruned quality: 1.4\% at $\delta = 0.1$ and 6.8\% at $\delta = 0.5$ relative to a standard MoE.
+\end{itemize}
+
+\paragraph{Future work.} Scaling the study up, adding downstream evaluations, testing usage-targeted dropout, scheduling $\delta$ over training (for example strong early to fix the split, weaker later to recover unpruned quality), and measuring the actual memory and latency of the pruned models.
+
+\section{Conclusion}
+
+Training an MoE with expert dropout targeted by an online criticality estimate makes its least-critical experts removable without fine-tuning: removing 2 of 8 experts per layer costs 4.7\% instead of 25.5\%, and with stronger dropout ($\delta = 0.5$) removing half of them costs 2.6\%. The effect comes from the dropout alone, and specifically from its targeting: uniform dropout at the same rate is worse whenever experts are removed by a ranking. The dropout strength sets the trade-off between unpruned quality and how cheaply the model can be pruned, so it should be chosen for the amount of pruning planned.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
