@@ -111,15 +111,14 @@ ablation_order = [
     ("adamoe_no_loss", "- Mod Loss", "✓", "✓", "✗", "✓"),
     ("adamoe_no_dropout", "- Expert Drop", "✓", "✓", "✓", "✗"),
     ("adamoe_full", "Full AdaMoE", "✓", "✓", "✓", "✓"),
+    ("adamoe_uniform_drop", "Uniform Drop", "✓", "✓", "✓", "uniform"),
 ]
 
-# Also check for ablation_ prefix naming
+# Also check for ablation_ prefix naming, and for seeded runs (the table shows seed 42)
 def find_result(key):
-    if key in results:
-        return results[key]
-    alt = f"ablation_{key.replace('adamoe_', '')}"
-    if alt in results:
-        return results[alt]
+    for k in (key, f"{key}_s42", f"ablation_{key.replace('adamoe_', '')}"):
+        if k in results:
+            return results[k]
     return None
 
 ablation_rows = []

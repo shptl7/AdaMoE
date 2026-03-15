@@ -14,11 +14,11 @@ Deploy (free, one-click):
     4. Deploy
 
 The dashboard reads from:
-    - logs/{run_name}/routing_logs.jsonl     
-    - logs/{run_name}/criticality_logs.jsonl 
-    - eval_results/*.json                    
-    - analysis_output/*.json                 
+    - logs/{run_name}/ and results/logs/{run_name}/ (routing and criticality logs)
+    - eval_results/*.json and results/runs/*.json (per-run evaluation summaries)
+    - analysis_output/*.json
     - checkpoints/                            (for interactive routing)
+Local runs in logs/ and eval_results/ win over the shipped results/ on a name clash.
 """
 
 import streamlit as st
@@ -80,7 +80,7 @@ st.markdown("""
 
 with st.sidebar:
     st.title("🧠 AdaMoE")
-    st.caption("Adaptive Mixture-of-Experts with Super Expert Protection")
+    st.caption("Criticality-targeted expert dropout for prunable Mixture-of-Experts")
     
     st.divider()
     
@@ -99,12 +99,12 @@ with st.sidebar:
     
     st.markdown("### About")
     st.markdown("""
-    AdaMoE introduces **criticality-aware routing** for 
-    Mixture-of-Experts transformers.
-    
-    Key innovation: detect and protect critical 
-    "super experts" during training using online 
-    gradient-based importance estimation.
+    AdaMoE trains Mixture-of-Experts transformers so that
+    their expendable experts are known, and removable,
+    by the end of training.
+
+    Key idea: expert dropout targeted by an online,
+    gradient-based estimate of each expert's criticality.
     """)
     
     st.divider()
@@ -118,7 +118,7 @@ with st.sidebar:
 # =============================================================================
 
 st.title("🧠 AdaMoE: Adaptive Mixture-of-Experts")
-st.markdown("### Detecting, Protecting, and Visualizing Critical Expert Pathways")
+st.markdown("### Training MoE models whose expendable experts can be pruned without fine-tuning")
 
 st.divider()
 
@@ -126,30 +126,30 @@ st.divider()
 col1, col2, col3, col4, col5 = st.columns(5)
 
 # Try to load latest results
-import json
+import sys
 from pathlib import Path
 
-results_path = Path("eval_results")
-best_result = None
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from dashboard.components.data_loader import load_eval_results
 
-if results_path.exists():
-    for f in sorted(results_path.glob("adamoe_full*.json")):
-        with open(f) as fp:
-            best_result = json.load(fp)
-        break
+results = load_eval_results()
+best_result = results.get("adamoe_full_s42") or next(
+    (r for name, r in sorted(results.items()) if name.startswith("adamoe_full")), None)
 
 if best_result:
-    col1.metric("Val Perplexity", f"{best_result.get('val_perplexity', 'N/A'):.1f}")
-    col2.metric("Total Params", f"{best_result.get('total_params_m', 0):.0f}M")
-    col3.metric("Active Params", f"{best_result.get('active_params_m', 0):.0f}M")
+    col1.metric("Val Perplexity", f"{best_result.get('val_perplexity', 0):.1f}")
+    col2.metric("Total Params", f"{best_result.get('total_params_m', 0):.1f}M")
+    col3.metric("Active Params", f"{best_result.get('active_params_m', 0):.1f}M")
     col4.metric("Super Experts", f"{best_result.get('num_super_experts', 'N/A')}")
-    col5.metric("Downstream Avg", f"{best_result.get('downstream_avg', 0):.1f}%")
+    col5.metric("Cost of pruning 2 of 8", f"+{best_result.get('prune_degradation_at_2', 0):.1f}%",
+                help="Val perplexity increase with the 2 least-critical experts removed "
+                     "from every MoE layer (zero mode).")
 else:
-    col1.metric("Val Perplexity", "—")
-    col2.metric("Total Params", "~520M")
-    col3.metric("Active Params", "~192M")
-    col4.metric("Super Experts", "—")
-    col5.metric("Downstream Avg", "—")
+    col1.metric("Val Perplexity", "n/a")
+    col2.metric("Total Params", "59.5M")
+    col3.metric("Active Params", "31.2M")
+    col4.metric("Super Experts", "n/a")
+    col5.metric("Cost of pruning 2 of 8", "n/a")
     st.info("💡 Run training and evaluation to populate metrics. See the README for instructions.")
 
 st.divider()
@@ -168,21 +168,26 @@ with col_left:
     of 6,144 can collapse a model.
     
     #### Our Solution
-    AdaMoE estimates **expert criticality online** during training 
-    using gradient-based importance signals, then adapts routing 
-    to protect critical experts.
+    AdaMoE estimates **expert criticality online** during training
+    (EMA gradient magnitude divided by EMA utilization) and drops
+    less critical experts more often. By the end of training the
+    expendable experts are known and can be removed without
+    fine-tuning.
     """)
 
 with col_right:
     st.markdown("""
-    #### Four Components
-    1. **Criticality Estimator** — Tracks gradient magnitude per expert 
-       via EMA, normalized by utilization
-    2. **Adaptive Capacity** — Critical experts get more token slots
-    3. **Modified Load Loss** — Less penalty for imbalance toward 
+    #### Four Criticality-Driven Mechanisms
+    1. **Routing Bias**: a learned bias on the router logits
+    2. **Adaptive Capacity**: critical experts get more token slots
+    3. **Modified Load Loss**: less penalty for imbalance toward
        critical experts
-    4. **Expert Dropout** — Regularize non-critical experts to 
-       build redundancy
+    4. **Targeted Expert Dropout**: non-critical experts are dropped
+       more often during training
+
+    Ablations show that only the targeted dropout matters for pruning:
+    removing 2 of 8 experts per layer costs 4.7% instead of 25.5%
+    for a standard MoE.
     """)
 
 st.divider()
@@ -194,24 +199,24 @@ Input Tokens
     │
     ▼
 ┌─────────────────────────────────────────────┐
-│  Token Embedding (32K vocab → 1024 dim)     │
+│  Token Embedding (32K vocab → 384 dim)      │
 └─────────────────┬───────────────────────────┘
                   │
     ┌─────────────▼─────────────┐
-    │  Layers 0-2: Dense        │  Standard Attention + SwiGLU FFN
+    │  Layers 0-1: Dense        │  Standard Attention + SwiGLU FFN
     └─────────────┬─────────────┘
                   │
     ┌─────────────▼─────────────┐
-    │  Layers 3-8: AdaMoE       │  Attention + Adaptive MoE (8 experts, top-2)
+    │  Layers 2-5: AdaMoE       │  Attention + Adaptive MoE (8 experts, top-2)
     │                           │
     │  ┌──────────────────┐     │  Criticality Estimator tracks
     │  │ Adaptive Router  │────▶│  gradient importance per expert.
-    │  │ (crit-aware)     │     │  Router biases toward critical experts.
-    │  └──────────────────┘     │  Non-critical experts get dropout.
+    │  │ (crit-aware)     │     │  Less critical experts are dropped
+    │  └──────────────────┘     │  more often during training.
     └─────────────┬─────────────┘
                   │
     ┌─────────────▼─────────────┐
-    │  Layers 9-11: Dense       │  Standard Attention + SwiGLU FFN
+    │  Layers 6-7: Dense        │  Standard Attention + SwiGLU FFN
     └─────────────┬─────────────┘
                   │
                   ▼

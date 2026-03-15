@@ -13,24 +13,36 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 
+# Local training writes logs/ and eval_results/; the repo ships the experiment
+# results under results/. Both are read, and a local run wins on a name clash.
+LOG_DIRS = ("logs", "results/logs")
+EVAL_DIRS = ("eval_results", "results/runs")
+
+
+def _run_dir(run_name: str, logs_dir: Optional[str]) -> Optional[Path]:
+    for d in ([logs_dir] if logs_dir else LOG_DIRS):
+        if (Path(d) / run_name).is_dir():
+            return Path(d) / run_name
+    return None
+
 
 # =============================================================================
 # Discover available runs
 # =============================================================================
 
 @st.cache_data(ttl=60)
-def discover_runs(logs_dir: str = "logs", ckpt_dir: str = "checkpoints") -> List[dict]:
+def discover_runs(logs_dir: Optional[str] = None, ckpt_dir: str = "checkpoints") -> List[dict]:
     """Find all training runs with available logs."""
     runs = []
-    logs_path = Path(logs_dir)
-    
-    if not logs_path.exists():
-        return runs
-    
-    for run_dir in sorted(logs_path.iterdir()):
-        if not run_dir.is_dir():
+    seen = set()
+    run_dirs = [p for d in ([logs_dir] if logs_dir else LOG_DIRS) if Path(d).exists()
+                for p in sorted(Path(d).iterdir())]
+
+    for run_dir in run_dirs:
+        if not run_dir.is_dir() or run_dir.name in seen:
             continue
-        
+        seen.add(run_dir.name)
+
         run_info = {
             "name": run_dir.name,
             "path": str(run_dir),
@@ -53,16 +65,17 @@ def discover_runs(logs_dir: str = "logs", ckpt_dir: str = "checkpoints") -> List
 # =============================================================================
 
 @st.cache_data(ttl=300)
-def load_routing_logs(run_name: str, logs_dir: str = "logs") -> Optional[pd.DataFrame]:
+def load_routing_logs(run_name: str, logs_dir: Optional[str] = None) -> Optional[pd.DataFrame]:
     """
     Load routing_logs.jsonl into a tidy DataFrame.
-    
+
     Returns DataFrame with columns:
         step, layer, expert, load, entropy, aux_loss, dropped
     """
-    log_path = Path(logs_dir) / run_name / "routing_logs.jsonl"
-    if not log_path.exists():
+    run_dir = _run_dir(run_name, logs_dir)
+    if run_dir is None or not (run_dir / "routing_logs.jsonl").exists():
         return None
+    log_path = run_dir / "routing_logs.jsonl"
     
     records = []
     with open(log_path) as f:
@@ -105,16 +118,17 @@ def load_routing_logs(run_name: str, logs_dir: str = "logs") -> Optional[pd.Data
 # =============================================================================
 
 @st.cache_data(ttl=300)
-def load_criticality_logs(run_name: str, logs_dir: str = "logs") -> Optional[pd.DataFrame]:
+def load_criticality_logs(run_name: str, logs_dir: Optional[str] = None) -> Optional[pd.DataFrame]:
     """
     Load criticality_logs.jsonl into a tidy DataFrame.
-    
+
     Returns DataFrame with columns:
         step, layer, expert, criticality, is_super, grad_norm, capacity
     """
-    log_path = Path(logs_dir) / run_name / "criticality_logs.jsonl"
-    if not log_path.exists():
+    run_dir = _run_dir(run_name, logs_dir)
+    if run_dir is None or not (run_dir / "criticality_logs.jsonl").exists():
         return None
+    log_path = run_dir / "criticality_logs.jsonl"
     
     records = []
     with open(log_path) as f:
@@ -158,18 +172,15 @@ def load_criticality_logs(run_name: str, logs_dir: str = "logs") -> Optional[pd.
 # =============================================================================
 
 @st.cache_data(ttl=300)
-def load_eval_results(results_dir: str = "eval_results") -> Dict[str, dict]:
+def load_eval_results(results_dir: Optional[str] = None) -> Dict[str, dict]:
     """Load all evaluation result JSONs."""
     results = {}
-    path = Path(results_dir)
-    
-    if not path.exists():
-        return results
-    
-    for f in sorted(path.glob("*.json")):
-        with open(f) as fp:
-            results[f.stem] = json.load(fp)
-    
+    # Reversed so the local directory, read last, wins on a name clash.
+    for d in reversed([results_dir] if results_dir else EVAL_DIRS):
+        for f in sorted(Path(d).glob("*.json")):
+            with open(f) as fp:
+                results[f.stem] = json.load(fp)
+
     return results
 
 
@@ -198,7 +209,7 @@ def load_analysis(analysis_dir: str = "analysis_output") -> dict:
 # =============================================================================
 
 @st.cache_data(ttl=300)
-def load_training_metrics(run_name: str, logs_dir: str = "logs") -> Optional[pd.DataFrame]:
+def load_training_metrics(run_name: str, logs_dir: Optional[str] = None) -> Optional[pd.DataFrame]:
     """
     Attempt to load training metrics.
     
@@ -235,7 +246,7 @@ def run_selector(key: str = "run_select", allow_multiple: bool = False):
     runs = discover_runs()
     
     if not runs:
-        st.warning("No training runs found in `logs/`. Train a model first!")
+        st.warning("No training runs found in `logs/` or `results/logs/`. Train a model first!")
         return None if not allow_multiple else []
     
     run_names = [r["name"] for r in runs]
