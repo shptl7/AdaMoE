@@ -23,5 +23,5 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install numpy pytest
 
-      - name: Run fast CPU tests
-        run: pytest tests/test_model.py tests/test_moe.py tests/test_adamoe.py -v
+      - name: Run CPU tests
+        run: pytest tests/ -v
