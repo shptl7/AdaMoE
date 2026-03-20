@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "adamoe"
 version = "0.1.0"
-description = "Adaptive Mixture-of-Experts with Super Expert Protection"
+description = "Criticality-targeted expert dropout for prunable Mixture-of-Experts"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"

@@ -1,8 +1,6 @@
 # Assets
 
-Images referenced by the top-level README.
+Images used by the top-level README and the technical report.
 
-- `dashboard.png` — screenshot/GIF of the Streamlit dashboard (add after running the dashboard).
-- `pruning_robustness.png` — perplexity-vs-experts-pruned curve (add after full training; see `RUNBOOK.md`).
-
-Until these exist, the README references them behind HTML comments so there are no broken images.
+- `pruning_robustness.png`, `delta_tradeoff.png`, `targeted_vs_uniform.png`, `finetune_recovery.png`, `criticality_evolution.png`: report figures, regenerated from `results/` by `python scripts/make_report_figures.py`.
+- `dashboard.png`: screenshot of the Streamlit dashboard (`streamlit run dashboard/app.py`), Super Experts page.

@@ -1,6 +1,6 @@
-# AdaMoE — Adaptive Mixture-of-Experts with Super-Expert Protection
+# AdaMoE: Criticality-Targeted Expert Dropout for Prunable Mixture-of-Experts
 
-> A from-scratch PyTorch transformer that estimates each expert's **criticality online during training** and adapts routing to protect the handful of "super experts" a model can't afford to lose.
+> A from-scratch PyTorch Mixture-of-Experts transformer that estimates each expert's **criticality online during training** and drops the less critical experts more often, so that by the end of training the expendable experts are known and can be **removed without fine-tuning**.
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c)
@@ -8,69 +8,86 @@
 ![Built from scratch](https://img.shields.io/badge/built%20from%20scratch-no%20HF%20Trainer-8a2be2)
 [![Tests](https://github.com/shptl7/AdaMoE/actions/workflows/tests.yml/badge.svg)](https://github.com/shptl7/AdaMoE/actions/workflows/tests.yml)
 
----
-
 ## TL;DR
 
-Mixture-of-Experts models rely on a tiny minority of **critical experts** — research on "super experts" shows that pruning as few as 3 of 6,144 experts can collapse a model. Yet standard MoE training treats every expert identically and penalizes *any* load imbalance equally.
+MoE models must keep every expert in memory, but experts are far from equally important. AdaMoE tracks how critical each expert is while training (`gradient magnitude ÷ utilization`, EMA-smoothed) and uses that estimate to target **expert dropout** at the less critical experts. On a 59.5M-parameter MoE (31.2M active) trained on 387M tokens, with 3 seeds:
 
-**AdaMoE** estimates expert criticality *online* — `gradient magnitude ÷ utilization`, EMA-smoothed — and uses it to protect critical experts through four coordinated mechanisms. The payoff is a model that is **more robust to expert pruning** at matched active-parameter count.
+- **Pruning becomes cheap.** Removing the 2 least-critical of 8 experts in every MoE layer raises perplexity by **4.7%** for AdaMoE against **25.5%** for a standard MoE (p = 0.0001). The unpruned model pays 1.4%.
+- **Only the dropout matters.** The other three criticality-driven mechanisms (routing bias, adaptive capacity, a reweighted balance loss) have no measurable effect on pruning.
+- **Dropout strength is a dial.** At δ = 0.5, removing **half** of the experts costs **2.6%** with no fine-tuning, lower than a pruned standard MoE reaches after fine-tuning on 40M tokens (38.71 against 39.49, p = 0.053). The unpruned model pays 6.8%.
+- **The targeting matters.** Uniform dropout at the same rate leaves 41.27 perplexity with half the experts removed, against 38.71.
 
-Everything here — the transformer, the router, the dispatch/capacity logic, the load-balancing loss, the online criticality estimator, the ablation harness, the evaluation suite, and the dashboard — is implemented **from scratch** (no Hugging Face `Trainer`, no `transformers` model classes).
+The full write-up is in [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md), with a LaTeX version in [`report/`](report/).
+
+![Pruning robustness](assets/pruning_robustness.png)
 
 ## The method
 
-AdaMoE adds four criticality-aware mechanisms on top of a standard top-k MoE:
+AdaMoE adds an online criticality estimator and four mechanisms that use it on top of a standard top-k MoE. Each mechanism can be switched off for ablation.
 
-1. **Criticality estimator** — per expert *i*, track `criticality_i = grad_magnitude_i / (utilization_i + ε)` via EMA. High gradient impact per unit of traffic ⇒ a critical expert.
-2. **Adaptive capacity** — `capacity_i = C · (N_tokens · k / N_experts) · (1 + β · criticality_i)`. Critical experts get more token slots before overflow.
-3. **Modified load-balancing loss** — `L = α · N · Σ_i (w_i · f_i · p_i)` with `w_i = 1 / (1 + γ · criticality_i)`. Imbalance toward critical experts is penalized less.
-4. **Expert dropout** — drop non-critical experts with `p_i = δ · (1 − criticality_i)`, forcing redundancy while sparing the critical ones.
+- **Criticality estimator.** For each expert *i*, track `criticality_i = grad_norm_i / (utilization_i + ε)` with EMAs, min-max normalized per layer. An expert is critical if the loss is sensitive to its output relative to the traffic it handles.
+- **Targeted expert dropout** (the part that matters). During training, drop expert *i* with probability `p_i = δ · (1 − criticality_i)`: the least critical expert is dropped with probability δ and the most critical is never dropped.
+- **Routing bias.** A small learned MLP turns the criticality vector into a bias on the router logits.
+- **Adaptive capacity.** `capacity_i = C · (N·k/E) · (1 + β · criticality_i)`, so critical experts accept more tokens.
+- **Modified balance loss.** `L = α · E · Σ_i w_i · f_i · p_i` with `w_i = 1 / (1 + γ · criticality_i)`, so imbalance toward critical experts costs less.
 
-Every mechanism is independently toggleable via config flags, which drives a 7-way ablation table.
+At evaluation, pruning removes the k least-critical experts from every MoE layer and masks them out of the router, so tokens re-route to the surviving experts.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    A["Input tokens"] --> B["Token embedding<br/>32K vocab &rarr; 1024 dim"]
-    B --> C["Layers 0&ndash;2: Dense<br/>Attention + SwiGLU FFN"]
-    C --> D["Layers 3&ndash;8: Adaptive MoE<br/>Attention + criticality-aware MoE<br/>(8 experts, top-2)"]
-    D --> E["Layers 9&ndash;11: Dense<br/>Attention + SwiGLU FFN"]
+    A["Input tokens"] --> B["Token embedding<br/>32K vocab &rarr; 384 dim"]
+    B --> C["Layers 0-1: Dense<br/>Attention + SwiGLU FFN"]
+    C --> D["Layers 2-5: Adaptive MoE<br/>Attention + criticality-aware MoE<br/>(8 experts, top-2)"]
+    D --> E["Layers 6-7: Dense<br/>Attention + SwiGLU FFN"]
     E --> F["RMSNorm &rarr; LM head"]
     F --> G["Logits"]
-    CE["Criticality Estimator<br/>grad-norm &divide; utilization, EMA"]
+    CE["Criticality estimator<br/>grad-norm &divide; utilization, EMA"]
     D -. "per-expert grad norms" .-> CE
-    CE -. "online criticality" .-> D
+    CE -. "targeted expert dropout" .-> D
 ```
-
-## Built from scratch
-
-- **Transformer core** — RoPE, SwiGLU FFN, RMSNorm, pre-norm blocks, weight tying, flash-attention via `scaled_dot_product_attention`.
-- **MoE** — top-k router, softmax gating, token dispatch with per-expert **capacity** and token dropping, auxiliary **load-balancing loss**.
-- **Online criticality** — gradient-norm capture via backward hooks, EMA statistics, adaptive super-expert thresholding.
-- **Adaptive router** — criticality-biased gating, adaptive capacity, criticality-weighted balance loss, criticality-aware expert dropout.
-- **Training** — dense / MoE / AdaMoE trainers with mixed precision, gradient accumulation, cosine schedule + warmup, checkpoint/resume.
-- **Evaluation** — perplexity + downstream harness, expert specialization analysis, and a **pruning-robustness** benchmark.
-- **Dashboard** — Streamlit app visualizing routing dynamics, criticality evolution, and super-expert behavior.
-- **Tests** — pytest suite covering the transformer, MoE, adaptive routing, criticality, and evaluation.
 
 ## Results
 
-> **Full training runs are in progress.** The tables below are pre-wired; reproduce the numbers yourself with the [runbook](RUNBOOK.md) (Kaggle-friendly, ~500M tokens per run).
+All models train on the same 387M tokens of SlimPajama-6B. Pruning numbers are in mask mode (tokens re-route to surviving experts), mean ± std over 3 seeds. Every number below is generated from [`results/`](results/) by `scripts/make_report_figures.py`.
 
-| Model | Total params | Active params | Val PPL &darr; | Pruning robustness &uarr; |
-|-------|-------------:|--------------:|---------------:|--------------------------:|
-| Dense baseline           | — | — | — | n/a |
-| MoE baseline             | — | — | — | — |
-| **AdaMoE (full)**        | — | — | — | — |
-| AdaMoE − expert dropout  | — | — | — | — |
-| AdaMoE − modified loss   | — | — | — | — |
-| AdaMoE − all (= MoE)     | — | — | — | — |
+| Model | Total params | Active params | Val PPL | +% PPL, 2 of 8 pruned | +% PPL, 4 of 8 pruned |
+|---|---:|---:|---:|---:|---:|
+| Dense (1 seed) | 26.5M | 26.5M | 40.25 | n/a | n/a |
+| Standard MoE | 59.5M | 31.2M | 35.34 ± 0.20 | 25.5 ± 0.9 | 86.5 ± 4.7 |
+| AdaMoE without dropout | 59.5M | 31.2M | 35.37 ± 0.08 | 20.0 ± 2.3 | 72.2 ± 2.8 |
+| **AdaMoE** (δ = 0.1) | 59.5M | 31.2M | 35.84 ± 0.10 | **4.7 ± 0.3** | **17.7 ± 1.2** |
 
-**Pruning-robustness curve** (perplexity vs. number of experts pruned) — the central result. Coming from the full runs; see [`RUNBOOK.md`](RUNBOOK.md).
+**Dropout strength.** Each increase in δ costs some unpruned perplexity and makes pruning cheaper. The best δ depends on how much you plan to prune: δ = 0.1 is best for light pruning, and δ = 0.5 for removing half the experts.
 
-<!-- ![Pruning robustness](assets/pruning_robustness.png) -->
+| Dropout | δ | Val PPL | PPL, 2 pruned | PPL, 4 pruned |
+|---|---:|---:|---:|---:|
+| none | 0 | 35.37 ± 0.08 | 42.43 ± 0.84 | 60.92 ± 1.05 |
+| targeted | 0.1 | 35.84 ± 0.10 | 37.53 ± 0.22 | 42.20 ± 0.52 |
+| targeted | 0.2 | 36.35 ± 0.04 | 37.31 ± 0.13 | 40.09 ± 0.52 |
+| targeted | 0.5 | 37.73 ± 0.03 | 37.77 ± 0.01 | **38.71 ± 0.02** |
+| uniform | 0.5 | 37.80 ± 0.24 | 38.94 ± 0.20 | 41.51 ± 0.14 |
+
+![Dropout strength trade-off](assets/delta_tradeoff.png)
+
+**Targeted against uniform dropout.** At the same drop rate, targeted dropout makes the low-criticality experts nearly free to remove and leaves the top experts essential. Uniform dropout spreads robustness evenly, which is safer if you prune blind but worse whenever you prune by a ranking.
+
+![Targeted against uniform dropout](assets/targeted_vs_uniform.png)
+
+The [technical report](TECHNICAL_REPORT.md) covers the full ablation table, the comparison with pruning followed by fine-tuning, the choice of pruning ranking, how criticality evolves during training, and the limitations (one model scale, perplexity only, memory savings but not compute savings).
+
+## Built from scratch
+
+- **Transformer core.** RoPE, SwiGLU FFN, RMSNorm, pre-norm blocks, weight tying, attention via `scaled_dot_product_attention`.
+- **MoE.** Top-k router, softmax gating, token dispatch with per-expert capacity and token dropping, auxiliary load-balancing loss.
+- **Online criticality.** Gradient-norm capture through backward hooks, bias-corrected EMA statistics, super-expert flagging.
+- **Adaptive router.** Criticality bias, adaptive capacity, criticality-weighted balance loss, targeted and uniform expert dropout.
+- **Training.** Dense, MoE and AdaMoE trainers with mixed precision, gradient accumulation, cosine schedule with warmup, checkpoint and resume, and an offline pipeline that trains from pre-tokenized token files.
+- **Evaluation.** Perplexity, expert analysis, and a pruning-robustness benchmark with two pruning modes (masked or zeroed experts) and four rankings (least-critical, least-used, random, most-critical).
+- **Experiments.** Kaggle notebooks that train four runs in parallel on 4× L4, re-evaluate checkpoints, and fine-tune pruned models.
+- **Dashboard.** Streamlit app for routing dynamics, criticality evolution and model comparison.
+- **Tests.** pytest suite covering the transformer, MoE, adaptive routing, criticality, data loading and evaluation.
 
 ## Quickstart
 
@@ -79,41 +96,60 @@ git clone https://github.com/shptl7/AdaMoE.git
 cd AdaMoE
 pip install -r requirements.txt
 
-# run the fast test suite (CPU, no downloads)
-pytest tests/test_model.py tests/test_moe.py tests/test_adamoe.py -v
+# run the test suite (CPU, no downloads)
+pytest tests/ -v
 
 # smoke-test AdaMoE training (CPU, 100 steps)
 python scripts/train_adamoe.py --variant full --run_name adamoe_smoke \
     --max_steps 100 --micro_batch_size 2 --gradient_accumulation_steps 1 \
     --no_wandb --no_compile
+
+# regenerate the report's tables and figures from results/
+python scripts/make_report_figures.py
 ```
 
-See [`RUNBOOK.md`](RUNBOOK.md) for the full training recipe on free Kaggle GPUs.
+[RUNBOOK.md](RUNBOOK.md) describes how the full experiments were run on Kaggle and how to reproduce them.
 
 ## Dashboard
 
-An interactive Streamlit dashboard visualizes training curves, expert utilization, live token routing, and criticality/super-expert dynamics.
+The Streamlit dashboard shows training curves, expert utilization, criticality evolution and a model comparison. It reads the shipped results in `results/` out of the box, plus any runs you train locally into `logs/` and `eval_results/`.
 
 ```bash
 pip install -r requirements.txt
 streamlit run dashboard/app.py
 ```
 
-<!-- ![AdaMoE dashboard](assets/dashboard.png) -->
+![AdaMoE dashboard](assets/dashboard.png)
 
 ## Project structure
 
 ```
 AdaMoE/
-├── configs/            # dataclass training config + CLI overrides
+├── configs/              # dataclass training config + CLI overrides
 ├── src/
-│   ├── model/          # transformer, router, experts, MoE, criticality, adaptive router
-│   ├── training/       # data pipeline + dense/MoE/AdaMoE trainers
-│   └── evaluation/     # eval harness, expert analysis, results aggregation
-├── scripts/            # training + evaluation + dashboard entry points
-├── dashboard/          # Streamlit multi-page app
-├── tests/              # pytest suite
-└── RUNBOOK.md          # reproduce the results on free GPUs
+│   ├── model/            # transformer, router, experts, MoE, criticality, adaptive router
+│   ├── training/         # data pipeline + dense/MoE/AdaMoE trainers
+│   └── evaluation/       # eval harness, pruning robustness, expert analysis
+├── scripts/              # training, data preparation, evaluation, report figures
+├── notebooks/            # Kaggle notebooks: training, re-evaluation, fine-tuning
+├── results/              # per-run evaluation summaries, headline-run logs, tables
+├── assets/               # figures used by the README and the report
+├── report/               # LaTeX version of the technical report
+├── dashboard/            # Streamlit multi-page app
+├── tests/                # pytest suite
+├── TECHNICAL_REPORT.md   # full write-up
+└── RUNBOOK.md            # how the experiments were run
+```
+
+## Citation
+
+```bibtex
+@misc{patel2026adamoe,
+  title  = {AdaMoE: Criticality-Targeted Expert Dropout Makes Mixture-of-Experts Models Prunable Without Fine-Tuning},
+  author = {Patel, Shrey},
+  year   = {2026},
+  url    = {https://github.com/shptl7/AdaMoE}
+}
 ```
 
 ## License
