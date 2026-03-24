@@ -5,9 +5,13 @@ Centralized data loading with Streamlit caching.
 All pages import from here to avoid redundant I/O.
 """
 
+import csv
 import json
+import re
+import statistics
+from collections import defaultdict
 from pathlib import Path
-from typing import Optional, Dict, List
+from typing import Optional, Dict, List, Tuple
 
 import streamlit as st
 import pandas as pd
@@ -17,6 +21,17 @@ import numpy as np
 # results under results/. Both are read, and a local run wins on a name clash.
 LOG_DIRS = ("logs", "results/logs")
 EVAL_DIRS = ("eval_results", "results/runs")
+
+# Shipped experiment results, resolved from this file so the Home and Results
+# pages work whatever directory streamlit is launched from.
+RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
+RUN_RE = re.compile(r"adamoe_(.+?)(?:_d([\d.]+))?_s(\d+)$")
+NO_DROPOUT = {"baseline", "no_dropout"}
+VARIANT_NAMES = {
+    "baseline": "Standard MoE", "full": "AdaMoE", "no_dropout": "AdaMoE, no dropout",
+    "uniform_drop": "Uniform dropout", "no_bias": "AdaMoE, no bias",
+    "no_capacity": "AdaMoE, no adaptive capacity", "no_loss": "AdaMoE, no modified loss",
+}
 
 
 def _run_dir(run_name: str, logs_dir: Optional[str]) -> Optional[Path]:
@@ -257,14 +272,20 @@ def run_selector(key: str = "run_select", allow_multiple: bool = False):
             run_names,
             default=run_names[:3] if len(run_names) >= 3 else run_names,
             key=key,
+            format_func=run_label,
         )
         return selected
     else:
+        # Open on the headline run; logs/ can also hold folders without logs.
+        with_logs = [r["name"] for r in runs if r["has_routing"]]
+        default = ("adamoe_full_s42" if "adamoe_full_s42" in run_names
+                   else with_logs[0] if with_logs else run_names[-1])
         selected = st.selectbox(
             "Select training run",
             run_names,
-            index=len(run_names) - 1,  # default to latest
+            index=run_names.index(default),
             key=key,
+            format_func=run_label,
         )
         return selected
 
@@ -276,3 +297,70 @@ def get_run_info(run_name: str) -> Optional[dict]:
         if r["name"] == run_name:
             return r
     return None
+
+
+# =============================================================================
+# Experiment results: groups of seeded runs
+# =============================================================================
+
+def group_key(run_name: str) -> Optional[Tuple[str, float]]:
+    """(variant, dropout strength) for a seeded run name, None for anything else."""
+    m = RUN_RE.fullmatch(run_name)
+    if m is None or m.group(1) not in VARIANT_NAMES:
+        return None
+    variant, delta = m.group(1), m.group(2)
+    return variant, 0.0 if variant in NO_DROPOUT else float(delta or 0.1)
+
+
+def group_label(key: Tuple[str, float]) -> str:
+    """Readable name for a (variant, dropout strength) group."""
+    variant, delta = key
+    name = VARIANT_NAMES[variant]
+    return name if variant in NO_DROPOUT else f"{name}, δ={delta:g}"
+
+
+def run_label(run_name: str) -> str:
+    """Readable name for a run, keeping the folder name; unseeded names pass through."""
+    key = group_key(run_name)
+    if key is None:
+        return run_name
+    return f"{group_label(key)}, seed {RUN_RE.fullmatch(run_name).group(3)} ({run_name})"
+
+
+@st.cache_data(ttl=300)
+def load_reeval_groups() -> Dict[Tuple[str, float], List[dict]]:
+    """Re-evaluation JSONs (both pruning modes, all rankings) grouped by variant and delta."""
+    groups = defaultdict(list)
+    for f in sorted((RESULTS_DIR / "reeval").glob("*.json")):
+        r = json.loads(f.read_text())
+        key = group_key(r["run"])
+        if key is not None:
+            groups[key].append(r)
+    return dict(groups)
+
+
+@st.cache_data(ttl=300)
+def load_finetune_curves() -> Dict[Tuple[str, int], Dict[int, List[float]]]:
+    """Fine-tuning perplexities per (variant, experts pruned) and token budget in millions."""
+    path = RESULTS_DIR / "finetune" / "finetune_runs.csv"
+    if not path.exists():
+        return {}
+    out = defaultdict(lambda: defaultdict(list))
+    with open(path, encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            for budget in (0, 10, 20, 40):
+                out[(row["variant"], int(row["prune"]))][budget].append(float(row[f"ppl@{budget}M"]))
+    return {k: dict(v) for k, v in out.items()}
+
+
+def pruned_ppl(r: dict, k: int, ranking: str, mode: str) -> float:
+    """Val perplexity with k experts removed per MoE layer; random is the mean over draws."""
+    p = r["pruning"][mode][ranking]
+    if ranking == "random":
+        return statistics.mean(d["perplexities"][str(k)] for d in p["draws"])
+    return p["perplexities"][str(k)]
+
+
+def pruned_pct(r: dict, k: int, ranking: str, mode: str) -> float:
+    """Percent increase over the run's unpruned perplexity with k experts removed."""
+    return 0.0 if k == 0 else r["pruning"][mode][ranking]["degradation_pct"][str(k)]
