@@ -19,7 +19,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from dashboard.components.data_loader import load_analysis, discover_runs, get_run_info
 
-st.set_page_config(page_title="Routing | AdaMoE", page_icon="🔀", layout="wide")
 st.title("🔀 Interactive Token Routing")
 st.caption("See which experts process each token in your text.")
 

@@ -19,7 +19,6 @@ from dashboard.components.data_loader import (
     run_selector, load_routing_logs, load_criticality_logs, load_analysis,
 )
 
-st.set_page_config(page_title="Expert Map | AdaMoE", page_icon="🗺️", layout="wide")
 st.title("🗺️ Expert Utilization Map")
 
 run_name = run_selector(key="map_run")

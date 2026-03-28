@@ -1,0 +1,4 @@
+[theme]
+base = "light"
+# Matches the AdaMoE line color in every chart, instead of Streamlit's default red.
+primaryColor = "#2a78d6"

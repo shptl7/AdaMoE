@@ -23,7 +23,6 @@ from dashboard.components.data_loader import (
     run_selector, load_criticality_logs, load_eval_results, load_analysis,
 )
 
-st.set_page_config(page_title="Super Experts | AdaMoE", page_icon="⭐", layout="wide")
 st.title("⭐ Super Expert Analysis")
 st.caption("Understanding which experts are critical and why.")
 

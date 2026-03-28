@@ -18,7 +18,6 @@ from dashboard.components.data_loader import (
     run_selector, load_routing_logs, load_criticality_logs, load_training_metrics,
 )
 
-st.set_page_config(page_title="Training | AdaMoE", page_icon="📈", layout="wide")
 st.title("📈 Training Metrics")
 
 # ── Run selector ────────────────────────────────────────────
