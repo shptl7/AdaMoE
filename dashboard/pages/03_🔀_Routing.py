@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
-from dashboard.components.data_loader import load_analysis, discover_runs, get_run_info
+from dashboard.components.data_loader import load_analysis, discover_runs, get_run_info, group_key
 
 st.title("🔀 Interactive Token Routing")
 st.caption("See which experts process each token in your text.")
@@ -57,6 +57,7 @@ if available_ckpts and st.checkbox("Use live inference (requires GPU)", value=Fa
             try:
                 import torch
                 from transformers import AutoTokenizer
+                from configs.train_config import DataConfig
                 from src.model.transformer import AdaMoEConfig
                 from src.model.adamoe_transformer import create_adamoe_model
                 from src.evaluation.expert_analysis import get_token_routing_map
@@ -64,9 +65,9 @@ if available_ckpts and st.checkbox("Use live inference (requires GPU)", value=Fa
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 config = AdaMoEConfig()
                 
-                variant = "full"
-                if "baseline" in run_name: variant = "baseline"
-                elif "no_dropout" in run_name: variant = "no_dropout"
+                # Dropout strength only matters in training, so the variant alone rebuilds the model.
+                key = group_key(run_name)
+                variant = key[0] if key else "full"
                 
                 model = create_adamoe_model(config, variant=variant)
                 ckpt = torch.load(run_info["checkpoint_path"],
@@ -74,9 +75,8 @@ if available_ckpts and st.checkbox("Use live inference (requires GPU)", value=Fa
                 model.load_state_dict(ckpt["model_state_dict"])
                 model = model.to(device).eval()
                 
-                tokenizer = AutoTokenizer.from_pretrained(
-                    "EleutherAI/gpt-neox-20b", trust_remote_code=True
-                )
+                # The tokenizer the models were trained with (32K Llama 2 vocabulary).
+                tokenizer = AutoTokenizer.from_pretrained(DataConfig().tokenizer_name)
                 
                 routing_map = get_token_routing_map(model, tokenizer, text_input, device)
                 use_live = True

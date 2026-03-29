@@ -160,11 +160,11 @@ if routing_df is not None and len(routing_df) > 0:
             )
             fig.update_layout(height=400, template="plotly_white")
             
-            # Add uniform reference line
+            # Each token picks top-k experts, so loads sum to k per layer and even routing is k / E.
             num_experts = step_data["expert"].nunique()
-            fig.add_hline(y=1.0/num_experts, line_dash="dash",
-                         line_color="red", opacity=0.5,
-                         annotation_text="Uniform")
+            even = step_data.groupby("layer")["load"].sum().mean() / num_experts
+            fig.add_hline(y=even, line_dash="dash", line_color="#52514e", opacity=0.7,
+                          annotation_text=f"Even routing ({even:.2f})")
             
             st.plotly_chart(fig, use_container_width=True)
         

@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from dashboard.components.data_loader import (
-    run_selector, load_criticality_logs, load_eval_results, load_analysis,
+    run_selector, load_criticality_logs, load_analysis,
 )
 
 st.title("⭐ Super Expert Analysis")
@@ -35,7 +35,6 @@ if not run_name:
     st.stop()
 
 crit_df = load_criticality_logs(run_name)
-eval_results = load_eval_results()
 analysis = load_analysis()
 
 if crit_df is None:
@@ -250,54 +249,4 @@ if "capacity" in latest_df.columns and latest_df["capacity"].sum() > 0:
 # =============================================================================
 
 st.markdown("---")
-st.markdown("## Pruning Robustness Comparison")
-st.caption("The key result: AdaMoE degrades more gracefully when experts are removed.")
-
-# Load pruning data from eval results
-prune_data = {}
-for name, data in eval_results.items():
-    if "prune_perplexities" in data and data["prune_perplexities"]:
-        prune_data[name] = data["prune_perplexities"]
-
-if prune_data:
-    fig = go.Figure()
-    line_styles = {"adamoe_full": dict(color="#f5576c", width=3),
-                   "moe_baseline": dict(color="#667eea", width=3),
-                   "adamoe_no_dropout": dict(color="#ffa726", width=2, dash="dash"),
-                   "adamoe_baseline": dict(color="#90a4ae", width=2, dash="dot")}
-    
-    for model_name, ppls in prune_data.items():
-        x_vals = sorted(int(k) for k in ppls.keys())
-        y_vals = [ppls[str(k)] if str(k) in ppls else ppls.get(k) for k in x_vals]
-        
-        style = line_styles.get(model_name, dict(color="gray", width=1))
-        
-        display_name = model_name.replace("_", " ").title()
-        fig.add_trace(go.Scatter(
-            x=x_vals,
-            y=y_vals,
-            mode="lines+markers",
-            name=display_name,
-            line=style,
-            marker=dict(size=8),
-        ))
-    
-    fig.update_layout(
-        height=450,
-        template="plotly_white",
-        xaxis_title="Number of Experts Pruned (per layer)",
-        yaxis_title="Validation Perplexity",
-        title="Pruning Robustness: Perplexity vs. Experts Removed",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02),
-    )
-    
-    st.plotly_chart(fig, use_container_width=True)
-    
-    st.info("""
-    **Key insight:** AdaMoE (full) shows the smallest perplexity increase 
-    when experts are pruned, because expert dropout during training forced 
-    the model to develop redundancy among non-critical experts.
-    """)
-else:
-    st.info("Run evaluation with pruning to see this chart:\n\n"
-            "```\npython scripts/evaluate.py --checkpoint path/to/ckpt\n```")
+st.info("Pruning results across all runs, in both pruning modes, are on the **Results** page.")

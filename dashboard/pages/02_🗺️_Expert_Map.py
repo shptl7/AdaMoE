@@ -78,7 +78,7 @@ if len(step_data) > 0:
         y=[f"Layer {l}" for l in layers],
         colorscale="Viridis",
         colorbar=dict(title="Load"),
-        hovertemplate="Layer %{y}<br>%{x}<br>Load: %{z:.3f}<extra></extra>",
+        hovertemplate="%{y}<br>%{x}<br>Load: %{z:.3f}<extra></extra>",
     ))
     
     fig.update_layout(
@@ -120,7 +120,7 @@ if crit_df is not None and len(crit_df) > 0:
             colorscale="Hot",
             reversescale=True,
             colorbar=dict(title="Criticality"),
-            hovertemplate="Layer %{y}<br>%{x}<br>Criticality: %{z:.3f}<extra></extra>",
+            hovertemplate="%{y}<br>%{x}<br>Criticality: %{z:.3f}<extra></extra>",
         ))
         
         fig.update_layout(
