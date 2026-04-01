@@ -1,8 +1,8 @@
 """
-Page 2: Expert Utilization Heatmap
-====================================
-The "signature visualization" of the project.
-Shows which experts are active across layers, with super experts highlighted.
+Page: Expert Map
+================
+Which experts carry the traffic in each MoE layer, and how critical each one is,
+at any logged step of one training run.
 """
 
 import streamlit as st
@@ -18,8 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from dashboard.components.data_loader import (
     run_selector, load_routing_logs, load_criticality_logs, load_analysis,
 )
-
-st.title("🗺️ Expert Utilization Map")
+st.title("🗺️ Expert Map")
+st.markdown("Every expert in every MoE layer at one moment of training: how much traffic it gets and "
+            "how critical it is. The step slider applies to both maps.")
 
 run_name = run_selector(key="map_run")
 if not run_name:
@@ -29,19 +30,20 @@ routing_df = load_routing_logs(run_name)
 crit_df = load_criticality_logs(run_name)
 
 if routing_df is None:
-    st.warning("No routing logs found. Train an MoE model first.")
+    st.info(f"`{run_name}` has no routing logs. Pick another run.")
     st.stop()
 
 # =============================================================================
 # Main Heatmap: Layers × Experts
 # =============================================================================
 
-st.markdown("### Expert Load Heatmap")
-st.caption("Rows = MoE layers, Columns = experts. Color = fraction of tokens routed. ⭐ = super expert.")
-
 steps = sorted(routing_df["step"].unique())
-step_idx = st.slider("Training step", 0, len(steps)-1, len(steps)-1, key="heatmap_step")
-selected_step = steps[step_idx]
+selected_step = st.select_slider("Training step", options=steps, value=steps[-1], key="heatmap_step")
+
+st.markdown("### Expert load")
+st.caption("Rows are MoE layers and columns are experts. Color is the fraction of tokens that picked the "
+           "expert as one of their two, so a perfectly even layer reads 0.25 everywhere. "
+           "⭐ marks experts flagged as super experts at this step.")
 
 step_data = routing_df[routing_df["step"] == selected_step]
 
@@ -76,7 +78,7 @@ if len(step_data) > 0:
         z=heat_matrix,
         x=[f"Expert {e}" for e in experts],
         y=[f"Layer {l}" for l in layers],
-        colorscale="Viridis",
+        colorscale="Purples",
         colorbar=dict(title="Load"),
         hovertemplate="%{y}<br>%{x}<br>Load: %{z:.3f}<extra></extra>",
     ))
@@ -84,7 +86,7 @@ if len(step_data) > 0:
     fig.update_layout(
         height=max(300, len(layers) * 60),
         template="plotly_white",
-        title=f"Step {selected_step}",
+        title=f"Expert load at step {selected_step}",
         annotations=super_annotations,
     )
     
@@ -96,8 +98,10 @@ if len(step_data) > 0:
 
 if crit_df is not None and len(crit_df) > 0:
     st.markdown("---")
-    st.markdown("### Criticality Score Heatmap")
-    st.caption("Higher criticality = more important to the model. These are the experts you don't want to prune.")
+    st.markdown("### Criticality")
+    st.caption("How much the loss depends on each expert relative to its traffic, min-max normalized within "
+               "each layer, so every row has a 0 and a 1. Pruning removes the lowest-scoring experts first; "
+               "during the first 200 updates all scores are fixed at 1.")
     
     crit_step = crit_df[crit_df["step"] == selected_step]
     
@@ -117,8 +121,8 @@ if crit_df is not None and len(crit_df) > 0:
             z=crit_matrix,
             x=[f"Expert {e}" for e in experts],
             y=[f"Layer {l}" for l in layers],
-            colorscale="Hot",
-            reversescale=True,
+            colorscale="Blues",
+            zmin=0, zmax=1,
             colorbar=dict(title="Criticality"),
             hovertemplate="%{y}<br>%{x}<br>Criticality: %{z:.3f}<extra></extra>",
         ))
@@ -126,7 +130,7 @@ if crit_df is not None and len(crit_df) > 0:
         fig.update_layout(
             height=max(300, len(layers) * 60),
             template="plotly_white",
-            title=f"Criticality Scores at Step {selected_step}",
+            title=f"Criticality at step {selected_step}",
         )
         st.plotly_chart(fig, use_container_width=True)
 
@@ -208,7 +212,7 @@ if "expert_similarity" in analysis:
             colorbar=dict(title="Cosine Sim"),
         ))
         fig.update_layout(height=450, template="plotly_white",
-                         title=f"Layer {sel_layer} — Avg similarity: {sim_data[sel_layer]['avg_similarity']:.3f}")
+                         title=f"Layer {sel_layer}: average similarity {sim_data[sel_layer]['avg_similarity']:.3f}")
         st.plotly_chart(fig, use_container_width=True)
         
         # Critical vs non-critical comparison
@@ -218,3 +222,8 @@ if "expert_similarity" in analysis:
             c1.metric("Super Expert Internal Sim", f"{crit_comp['super_internal_sim']:.3f}")
             c2.metric("Normal Expert Internal Sim", f"{crit_comp['normal_internal_sim']:.3f}")
             c3.metric("Cross-Group Sim", f"{crit_comp['cross_group_sim']:.3f}")
+
+if "specialization" not in analysis and "expert_similarity" not in analysis:
+    st.markdown("---")
+    st.caption("Specialization by text category and expert weight similarity appear here once "
+               "`analysis_output/` exists: `python scripts/run_expert_analysis.py --checkpoint <path>`.")

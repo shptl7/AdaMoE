@@ -1,11 +1,10 @@
 """
-Page 3: Interactive Token Routing Visualization
-=================================================
-THE KILLER FEATURE. Users type a sentence, and see which tokens
-go to which experts in real-time.
+Page: Token Routing
+===================
+Type a sentence and see which experts each token is routed to.
 
-If a checkpoint is available, runs live inference.
-Otherwise, shows pre-computed sample routing maps.
+Runs live inference when a checkpoint is available in checkpoints/<run>/latest.pt;
+otherwise shows pre-computed routing maps from analysis_output/.
 """
 
 import streamlit as st
@@ -18,13 +17,23 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from dashboard.components.data_loader import load_analysis, discover_runs, get_run_info, group_key
-
-st.title("🔀 Interactive Token Routing")
-st.caption("See which experts process each token in your text.")
+st.title("🔀 Token Routing")
+st.markdown("Type a sentence and see which two experts each token is sent to in every MoE layer. "
+            "This needs a trained checkpoint, or routing maps pre-computed from one.")
 
 # =============================================================================
 # Input
 # =============================================================================
+
+runs = discover_runs()
+available_ckpts = [r for r in runs if r.get("has_checkpoint")]
+if not available_ckpts and not load_analysis().get("sample_routing_maps"):
+    st.info(
+        "No checkpoint or pre-computed routing maps are available for these runs. To use this page, "
+        "put a checkpoint at `checkpoints/<run>/latest.pt` for live routing, or pre-compute maps with "
+        "`python scripts/run_expert_analysis.py --checkpoint <path>`."
+    )
+    st.stop()
 
 default_text = "The quick brown fox jumps over the lazy dog."
 
@@ -38,10 +47,6 @@ text_input = st.text_area(
 # Try live inference first, fall back to pre-computed samples
 routing_map = None
 use_live = False
-
-# Check for available checkpoints
-runs = discover_runs()
-available_ckpts = [r for r in runs if r.get("has_checkpoint")]
 
 if available_ckpts and st.checkbox("Use live inference (requires GPU)", value=False):
     run_name = st.selectbox(
@@ -68,7 +73,7 @@ if available_ckpts and st.checkbox("Use live inference (requires GPU)", value=Fa
                 # Dropout strength only matters in training, so the variant alone rebuilds the model.
                 key = group_key(run_name)
                 variant = key[0] if key else "full"
-                
+
                 model = create_adamoe_model(config, variant=variant)
                 ckpt = torch.load(run_info["checkpoint_path"],
                                   map_location="cpu", weights_only=False)
@@ -100,10 +105,7 @@ if routing_map is None:
                                    key="sample_select")
         routing_map = samples[sample_idx]
     else:
-        st.warning(
-            "No routing data available. Run expert analysis first:\n\n"
-            "```\npython scripts/run_expert_analysis.py --checkpoint path/to/ckpt\n```"
-        )
+        st.info("No pre-computed routing maps found. Tick live inference above to route your own text.")
         st.stop()
 
 # =============================================================================

@@ -1,11 +1,8 @@
 """
-Page 4: Super Expert Analysis
-================================
-The heart of the AdaMoE story. Shows:
-- How criticality scores evolve over training
-- When super experts emerge
-- What makes a super expert "super"
-- Pruning robustness comparison
+Page: Criticality
+=================
+How each expert's criticality develops over one training run, which experts are
+flagged as super experts, and how adaptive capacity follows criticality.
 """
 
 import streamlit as st
@@ -23,8 +20,10 @@ from dashboard.components.data_loader import (
     run_selector, load_criticality_logs, load_analysis,
 )
 
-st.title("⭐ Super Expert Analysis")
-st.caption("Understanding which experts are critical and why.")
+st.title("⭐ Criticality")
+st.markdown("Which experts the model relies on, and how that develops over one training run. "
+            "Criticality is `EMA(gradient norm) / EMA(utilization)`, min-max normalized within each "
+            "layer; it decides which experts targeted dropout drops and which pruning removes.")
 
 # =============================================================================
 # Data Loading
@@ -38,16 +37,17 @@ crit_df = load_criticality_logs(run_name)
 analysis = load_analysis()
 
 if crit_df is None:
-    st.warning("No criticality logs found. Train with AdaMoE to generate these.")
-    st.info("```\npython scripts/train_adamoe.py --variant full\n```")
+    st.info(f"`{run_name}` has no criticality logs. Pick another run.")
     st.stop()
 
 # =============================================================================
 # Section 1: Criticality Evolution Over Training
 # =============================================================================
 
-st.markdown("## Criticality Score Evolution")
-st.caption("Watch how expert importance emerges and stabilizes over training. Super experts typically emerge in the first 20% of training.")
+st.markdown("## Criticality over training")
+st.caption("One line per expert in the chosen layer. Scores are fixed at 1 for the first 200 updates "
+           "(warmup). With strong targeted dropout the low-criticality experts separate early and stay "
+           "low; compare AdaMoE at δ=0.5 with uniform dropout.")
 
 layers = sorted(crit_df["layer"].unique())
 selected_layer = st.selectbox("Select layer", layers,
@@ -56,7 +56,8 @@ selected_layer = st.selectbox("Select layer", layers,
 
 layer_df = crit_df[crit_df["layer"] == selected_layer]
 experts = sorted(layer_df["expert"].unique())
-colors = px.colors.qualitative.Set1
+# Eight distinguishable hues, none as pale as Set1's yellow on a white background.
+colors = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 
 fig = go.Figure()
 
@@ -82,9 +83,9 @@ for e in experts:
 fig.update_layout(
     height=450,
     template="plotly_white",
-    xaxis_title="Training Step",
-    yaxis_title="Criticality Score",
-    title=f"Layer {selected_layer}: Expert Criticality Over Training",
+    xaxis_title="Training step",
+    yaxis_title="Criticality",
+    title=f"Layer {selected_layer}: criticality per expert (⭐ flagged as a super expert at some step)",
     legend=dict(orientation="h", yanchor="bottom", y=1.02),
 )
 
@@ -95,9 +96,11 @@ st.plotly_chart(fig, use_container_width=True)
 # =============================================================================
 
 st.markdown("---")
-st.markdown("## Current Super Expert Map")
+st.markdown("## Super experts at the last logged step")
 
 latest_step = crit_df["step"].max()
+st.caption(f"Each card is one expert's criticality at step {latest_step}. ⭐ marks experts flagged as super "
+           "experts: more than 1.5 standard deviations above their layer's mean.")
 latest_df = crit_df[crit_df["step"] == latest_step]
 
 if len(latest_df) > 0:
@@ -120,11 +123,11 @@ if len(latest_df) > 0:
                 # Visual indicator
                 if is_super:
                     st.markdown(f"""
-                    <div style="background: linear-gradient(135deg, #f093fb, #f5576c); 
+                    <div style="background: #6250d6;
                                 border-radius: 12px; padding: 15px; text-align: center; color: white;">
-                        <div style="font-size: 12px; opacity: 0.8;">Expert {int(row['expert'])}</div>
-                        <div style="font-size: 24px; font-weight: bold;">⭐ {crit_val:.2f}</div>
-                        <div style="font-size: 10px;">SUPER EXPERT</div>
+                        <div style="font-size: 12px; opacity: 0.8;">Expert {int(row['expert'])} ⭐</div>
+                        <div style="font-size: 24px; font-weight: bold;">{crit_val:.2f}</div>
+                        <div style="font-size: 10px;">Super expert</div>
                     </div>
                     """, unsafe_allow_html=True)
                 else:
@@ -144,13 +147,14 @@ if len(latest_df) > 0:
 # =============================================================================
 
 st.markdown("---")
-st.markdown("## What Makes Super Experts Special?")
+st.markdown("## What sets critical experts apart")
 
 col1, col2 = st.columns(2)
 
 with col1:
-    st.markdown("### Gradient Magnitude vs Utilization")
-    st.caption("Super experts have high gradient impact relative to their traffic share.")
+    st.markdown("### Gradient norm vs criticality")
+    st.caption("Each dot is one expert at the last logged step. Criticality also divides by traffic, so "
+               "experts with similar gradients can score very differently.")
     
     if len(latest_df) > 0:
         fig = px.scatter(
@@ -160,46 +164,47 @@ with col1:
             color="is_super",
             size="criticality",
             hover_data=["layer", "expert"],
-            color_discrete_map={True: "#f5576c", False: "#667eea"},
+            color_discrete_map={True: "#6250d6", False: "#2a78d6"},
             labels={
-                "grad_norm": "Gradient Magnitude (EMA)",
-                "criticality": "Criticality Score",
-                "is_super": "Super Expert",
+                "grad_norm": "Gradient norm",
+                "criticality": "Criticality",
+                "is_super": "Super expert",
             },
         )
         fig.update_layout(height=400, template="plotly_white")
         st.plotly_chart(fig, use_container_width=True)
 
 with col2:
-    st.markdown("### Criticality Distribution")
-    st.caption("The distribution should be skewed right — most experts are normal, a few are critical.")
-    
+    st.markdown("### Criticality distribution")
+    st.caption("Scores of all experts at the last logged step. Each layer contributes one 0 and one 1 by "
+               "construction.")
+
     if len(latest_df) > 0:
         fig = go.Figure()
         fig.add_trace(go.Histogram(
             x=latest_df["criticality"],
             nbinsx=20,
-            name="All Experts",
-            marker_color="#667eea",
+            name="All experts",
+            marker_color="#2a78d6",
             opacity=0.7,
         ))
-        
+
         super_df = latest_df[latest_df["is_super"]]
         if len(super_df) > 0:
             fig.add_trace(go.Histogram(
                 x=super_df["criticality"],
                 nbinsx=20,
-                name="Super Experts",
-                marker_color="#f5576c",
+                name="Super experts",
+                marker_color="#6250d6",
                 opacity=0.8,
             ))
-        
+
         fig.update_layout(
             height=400,
             template="plotly_white",
             barmode="overlay",
-            xaxis_title="Criticality Score",
-            yaxis_title="Count",
+            xaxis_title="Criticality",
+            yaxis_title="Experts",
         )
         st.plotly_chart(fig, use_container_width=True)
 
@@ -209,8 +214,10 @@ with col2:
 
 if "capacity" in latest_df.columns and latest_df["capacity"].sum() > 0:
     st.markdown("---")
-    st.markdown("## Adaptive Capacity Allocation")
-    st.caption("Critical experts receive more token capacity. This is the adaptive mechanism in action.")
+    st.markdown("## Adaptive capacity")
+    st.caption("Token slots per expert at the last logged step: capacity = C · (N·k/E) · (1 + 0.3 · "
+               "criticality). Runs trained without adaptive capacity show equal bars. Ablations found this "
+               "mechanism does not change the cost of pruning.")
     
     sel_layer = st.selectbox("Layer", layers, key="cap_layer",
                               format_func=lambda x: f"Layer {x}")

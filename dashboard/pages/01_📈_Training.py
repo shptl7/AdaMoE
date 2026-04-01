@@ -1,7 +1,8 @@
 """
-Page 1: Training Metrics Dashboard
-====================================
-Live training curves, loss decomposition, routing health.
+Page: Routing Health
+====================
+How the router behaves over one training run: balance loss, entropy, load spread,
+dropped tokens, and how many experts are flagged as super experts.
 """
 
 import streamlit as st
@@ -18,7 +19,9 @@ from dashboard.components.data_loader import (
     run_selector, load_routing_logs, load_criticality_logs, load_training_metrics,
 )
 
-st.title("📈 Training Metrics")
+st.title("📈 Routing Health")
+st.markdown("How the router behaves over one training run: whether load stays balanced, how spread out "
+            "the routing is, and how many tokens overflow an expert's capacity. Pick a run below.")
 
 # ── Run selector ────────────────────────────────────────────
 run_name = run_selector(key="training_run")
@@ -31,23 +34,26 @@ crit_df = load_criticality_logs(run_name)
 metrics_df = load_training_metrics(run_name)
 
 if routing_df is None and metrics_df is None:
-    st.warning(f"No training logs found for run `{run_name}`.")
-    st.info("Start training with `python scripts/train_adamoe.py` to generate logs.")
+    st.info(f"`{run_name}` has no routing logs. Pick another run; runs trained with "
+            "`scripts/train_adamoe.py` write them to `logs/<run>/`.")
     st.stop()
-
-st.success(f"Loaded logs for **{run_name}**")
 
 # =============================================================================
 # Row 1: Key Metrics Over Time
 # =============================================================================
 
 if metrics_df is not None and len(metrics_df) > 0:
-    st.markdown("### Training Progress")
+    st.markdown("### Router health over training")
+    st.caption("At each logged step: the balance loss of the first MoE layer, router entropy averaged over "
+               "the MoE layers, the spread (std) of expert loads across all MoE layers, and tokens dropped "
+               "in all MoE layers because their chosen expert was full. Falling balance loss and load "
+               "spread mean traffic is evening out across experts.")
     
     fig = make_subplots(
         rows=2, cols=2,
-        subplot_titles=("Auxiliary Loss", "Router Entropy", "Load Std Dev", "Tokens Dropped"),
-        vertical_spacing=0.12,
+        subplot_titles=("Balance loss (first MoE layer)", "Router entropy (mean)",
+                        "Load spread (std)", "Tokens dropped"),
+        vertical_spacing=0.22,
         horizontal_spacing=0.08,
     )
     
@@ -91,8 +97,10 @@ if metrics_df is not None and len(metrics_df) > 0:
 # =============================================================================
 
 if routing_df is not None and len(routing_df) > 0:
-    st.markdown("### Per-Layer Router Entropy Over Training")
-    st.caption("Higher entropy = more uniform routing. Sharp drops may indicate routing collapse.")
+    st.markdown("### Router entropy per MoE layer")
+    st.caption("Entropy of each layer's routing probabilities, in nats. The maximum, ln 8 ≈ 2.08, means a "
+               "token is spread evenly over all 8 experts; lower values mean the router picks experts with "
+               "more confidence.")
     
     # Get unique layers and subsample steps for performance
     layers = sorted(routing_df["layer"].unique())
@@ -126,22 +134,17 @@ if routing_df is not None and len(routing_df) > 0:
 # =============================================================================
 
 if routing_df is not None and len(routing_df) > 0:
-    st.markdown("### Expert Load Distribution Over Time")
-    st.caption("Watch how expert utilization evolves during training. Use the slider to scrub through steps.")
-    
+    st.markdown("### Expert load at one step")
+    st.caption("Fraction of tokens that picked each expert as one of their two experts, so each layer's "
+               "bars add up to 2. The dashed line is perfectly even routing. Drag the slider to move "
+               "through training.")
+
     steps = sorted(routing_df["step"].unique())
-    
-    # Step slider
-    step_idx = st.slider(
-        "Training step",
-        min_value=0,
-        max_value=len(steps) - 1,
-        value=len(steps) - 1,
-        key="load_step_slider",
-    )
-    selected_step = steps[step_idx]
-    
+    selected_step = st.select_slider("Training step", options=steps, value=steps[-1],
+                                     key="load_step_slider")
+
     step_data = routing_df[routing_df["step"] == selected_step]
+    step_data = step_data.assign(layer=step_data["layer"].map(lambda l: f"Layer {l}"))
     
     if len(step_data) > 0:
         col1, col2 = st.columns([2, 1])
@@ -154,12 +157,11 @@ if routing_df is not None and len(routing_df) > 0:
                 y="load",
                 color="layer",
                 barmode="group",
-                title=f"Expert Load at Step {selected_step}",
-                labels={"expert": "Expert ID", "load": "Fraction of Tokens", "layer": "Layer"},
-                color_continuous_scale="Viridis",
+                title=f"Expert load at step {selected_step}",
+                labels={"expert": "Expert", "load": "Fraction of tokens", "layer": "MoE layer"},
             )
             fig.update_layout(height=400, template="plotly_white")
-            
+
             # Each token picks top-k experts, so loads sum to k per layer and even routing is k / E.
             num_experts = step_data["expert"].nunique()
             even = step_data.groupby("layer")["load"].sum().mean() / num_experts
@@ -170,7 +172,7 @@ if routing_df is not None and len(routing_df) > 0:
         
         with col2:
             # Summary stats for this step
-            st.markdown(f"**Step {selected_step} Summary**")
+            st.markdown(f"**Step {selected_step}**")
             
             avg_entropy = step_data.groupby("layer")["entropy"].first().mean()
             max_load = step_data["load"].max()
@@ -189,8 +191,9 @@ if routing_df is not None and len(routing_df) > 0:
 
 if crit_df is not None and len(crit_df) > 0:
     st.markdown("---")
-    st.markdown("### ⭐ Super Expert Emergence")
-    st.caption("Tracks how many experts are classified as 'super' (critical) over training.")
+    st.markdown("### Experts flagged as super experts")
+    st.caption("An expert is flagged when its criticality is more than 1.5 standard deviations above its "
+               "layer's mean. The count is summed over the 4 MoE layers.")
     
     super_counts = crit_df.groupby("step")["is_super"].sum().reset_index()
     super_counts.columns = ["step", "num_super"]
