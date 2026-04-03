@@ -86,7 +86,7 @@ The [technical report](TECHNICAL_REPORT.md) covers the full ablation table, the 
 - **Training.** Dense, MoE and AdaMoE trainers with mixed precision, gradient accumulation, cosine schedule with warmup, checkpoint and resume, and an offline pipeline that trains from pre-tokenized token files.
 - **Evaluation.** Perplexity, expert analysis, and a pruning-robustness benchmark with two pruning modes (masked or zeroed experts) and four rankings (least-critical, least-used, random, most-critical).
 - **Experiments.** Kaggle notebooks that train four runs in parallel on 4× L4, re-evaluate checkpoints, and fine-tune pruned models.
-- **Dashboard.** Streamlit app for routing dynamics, criticality evolution and model comparison.
+- **Dashboard.** Streamlit app with the headline results, interactive pruning comparisons across all runs, and per-run routing and criticality views.
 - **Tests.** pytest suite covering the transformer, MoE, adaptive routing, criticality, data loading and evaluation.
 
 ## Quickstart
@@ -112,7 +112,13 @@ python scripts/make_report_figures.py
 
 ## Dashboard
 
-The Streamlit dashboard shows training curves, expert utilization, criticality evolution and a model comparison. It reads the shipped results in `results/` out of the box, plus any runs you train locally into `logs/` and `eval_results/`.
+The Streamlit dashboard opens on a **Home** page with the headline numbers and a guide to the rest.
+
+- **Results** compares every model under both pruning modes and all four ways of choosing which experts to remove, with the dropout-strength trade-off and how much fine-tuning a standard MoE needs to catch up.
+- **Routing Health**, **Expert Map** and **Criticality** look inside one training run: load balance, which experts carry the traffic, and how each expert's criticality develops.
+- **Token Routing** routes your own text through a model when a checkpoint is available.
+
+It reads the shipped results in `results/` out of the box, plus any runs you train locally into `logs/`.
 
 ```bash
 pip install -r requirements.txt
